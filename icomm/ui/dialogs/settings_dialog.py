@@ -172,7 +172,7 @@ class SettingsDialog(QDialog):
             "软件目录只放软件。"
         )
         hint.setTextFormat(Qt.RichText)
-        hint.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        hint.setProperty("appearanceHint", True)
         hint.setWordWrap(True)
         root.addWidget(hint)
 
@@ -223,6 +223,10 @@ class SettingsDialog(QDialog):
         home_form.addRow("工程仓库", home_row)
         layout.addWidget(home_box)
         layout.addWidget(self._build_home_hint())
+        self.alarm_sound_box = QCheckBox("播放报警提示音（警告／严重）")
+        layout.addWidget(self.alarm_sound_box)
+        self.alarm_sound_box = QCheckBox("播放报警提示音（警告／严重）")
+        layout.addWidget(self.alarm_sound_box)
 
         window_box = QGroupBox("窗口")
         window_form = QFormLayout(window_box)
@@ -241,7 +245,7 @@ class SettingsDialog(QDialog):
         window_row = QHBoxLayout()
         window_row.setSpacing(6)
         self.window_size_label = QLabel("")
-        self.window_size_label.setStyleSheet(f"color: {theme.TEXT_DIM};")
+        self.window_size_label.setProperty("appearanceHint", True)
         window_row.addWidget(self.window_size_label, 1)
         reset_button = QPushButton("恢复默认大小")
         reset_button.setToolTip("窗口被拉得太大／跑到屏幕外面时点这个")
@@ -306,7 +310,7 @@ class SettingsDialog(QDialog):
             "文件跟着工程走：换工程看的是那个工程自己的流水；导成 Excel / CSV 仍在文件菜单里。"
         )
         history_note.setWordWrap(True)
-        history_note.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        history_note.setProperty("appearanceHint", True)
         history_form.addRow("", history_note)
         layout.addWidget(history_box)
 
@@ -356,7 +360,7 @@ class SettingsDialog(QDialog):
             "清理只按「历史保留」天数删过期的历史/报警/通信/录波数据，"
             "刚采到的数据不受影响；关掉就一条不删。"
         )
-        purge_hint.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        purge_hint.setProperty("appearanceHint", True)
         purge_hint.setWordWrap(True)
         layout.addWidget(purge_hint)
 
@@ -483,9 +487,13 @@ class SettingsDialog(QDialog):
         basic_form.addRow("文件夹名", self.folder_edit)
 
         self.folder_hint = QLabel("")
-        self.folder_hint.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        self.folder_hint.setProperty("appearanceHint", True)
         self.folder_hint.setWordWrap(True)
         basic_form.addRow("", self.folder_hint)
+        self.home_view_combo = QComboBox()
+        self.home_view_combo.addItem("主回路", "diagram")
+        self.home_view_combo.addItem("设备工作台（单设备）", "device")
+        basic_form.addRow("工程主页", self.home_view_combo)
 
         self.archive_box = QSpinBox()
         self.archive_box.setRange(1, 3600)
@@ -505,7 +513,7 @@ class SettingsDialog(QDialog):
             "放工程目录内 => 整个工程可以打包成一个 .iprj 带走；\n"
             "指向自定义路径 => 松散模式，例如库放网络盘、参数表放共享目录给同事改。"
         )
-        note.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        note.setProperty("appearanceHint", True)
         note.setWordWrap(True)
         storage_layout.addWidget(note)
 
@@ -546,7 +554,7 @@ class SettingsDialog(QDialog):
             "工程里记住的周期写值配置。出于安全，打开工程时不会自动开始发送，\n"
             "需要在点位上右键或双击手动启动。"
         )
-        pnote.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        pnote.setProperty("appearanceHint", True)
         pnote.setWordWrap(True)
         periodic_layout.addWidget(pnote)
 
@@ -604,6 +612,8 @@ class SettingsDialog(QDialog):
         self._refresh_home_list()
         self.remember_window.setChecked(s.remember_window)
         self.fullscreen_box.setChecked(bool(s.fullscreen))
+        self.alarm_sound_box.setChecked(bool(s.alarm_sound))
+        self.alarm_sound_box.setChecked(bool(s.alarm_sound))
         self.window_size_label.setText(
             "下次启动会还原上次的大小与位置"
             if s.remember_window
@@ -642,6 +652,7 @@ class SettingsDialog(QDialog):
             f"工程在：{self._project_root}" if self._project_root else "工程还没有落盘到文件夹"
         )
         self.archive_box.setValue(max(1, int(p.history_interval_s)))
+        self.home_view_combo.setCurrentIndex(max(0, self.home_view_combo.findData(p.home_view)))
         self.retention_box.setValue(max(1, int(p.history_retention_days)))
         self.db_inside.setChecked(p.storage.db_in_project)
         self.db_path_edit.setText(p.storage.db_path)
@@ -727,6 +738,8 @@ class SettingsDialog(QDialog):
         s.project_home = os.path.normpath(self.project_home_edit.text().strip()) if self.project_home_edit.text().strip() else ""
         s.remember_window = self.remember_window.isChecked()
         s.fullscreen = self.fullscreen_box.isChecked()
+        s.alarm_sound = self.alarm_sound_box.isChecked()
+        s.alarm_sound = self.alarm_sound_box.isChecked()
         if not s.remember_window:
             s.window_geometry = ""
         s.default_sample = self.sample_combo.currentData() or ""
@@ -754,6 +767,7 @@ class SettingsDialog(QDialog):
         p.name = name
         p.folder_name = self.project.folder_name
         p.history_interval_s = self.archive_box.value()
+        p.home_view = self.home_view_combo.currentData()
         p.history_retention_days = self.retention_box.value()
         p.storage = ProjectStorage(
             db_in_project=self.db_inside.isChecked(),

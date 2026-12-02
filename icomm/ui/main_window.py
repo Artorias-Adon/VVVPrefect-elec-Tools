@@ -17,16 +17,21 @@ from PySide6.QtCore import QObject, QPoint, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QDockWidget,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QListWidgetItem,
+    QListWidget,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPushButton,
     QSizePolicy,
     QStackedWidget,
+    QVBoxLayout,
     QWidget,
 )
 from .. import APP_DESCRIPTION, APP_NAME, APP_SHORT, APP_VERSION, __copyright__, __license__
@@ -49,6 +54,7 @@ from .tools import param_record
 from .bridge import EngineBridge
 from .energy_service import EnergyService
 from .notify import NotificationCenter
+from .dialogs.alarm_rules import AlarmRulesDialog
 from .dialogs.appearance_editor import AppearanceEditor  # noqa: F401  (供外部引用)
 from .dialogs.automation_panel import AutomationPanel
 from .dialogs.channel_editor import ChannelEditor  # noqa: F401
@@ -70,7 +76,8 @@ from .pages.scope import ScopePage
 from .pages.trend import TrendPage
 from .qtboot import prepare_qt
 from .tool_dock import TOOL_PAGE_PREFIX, NavList, install_page_grip
-from .widgets import ElidedLabel
+from .tools.mini_scope import MiniScopeWindow
+from .widgets import ElidedLabel, WaveCard
 
 NAV_ITEMS = ["主页", "运行监视", "示波器", "历史趋势", "报警记录", "通信监视", "设备与点位", "报告生成"]
 
@@ -178,6 +185,7 @@ class MainWindow(QMainWindow):
         self._attach_storage()
         self._attach_engine()
         self.scope_page.set_preferences(self.settings)
+        self._show_home()
         self._update_title()
         self._remember_project_path()
         # 上次钉在左侧栏的工具页恢复回来
@@ -366,6 +374,10 @@ class MainWindow(QMainWindow):
 
         self.stack = QStackedWidget()
         self._page_widgets: list[QWidget] = []
+        self.scope_page = ScopePage(self.project, self.storage)
+        self.scope_page.output_path = self.output_path
+        self.scope_page.curveStyleChanged.connect(self._on_scope_curve_changed)
+        self.scope_page.viewChanged.connect(self._scope_view_changed)
         self._create_pages()
         layout.addWidget(self.stack, 1)
 
@@ -380,8 +392,6 @@ class MainWindow(QMainWindow):
             self.project, order=self.settings.display_order,
             group_rows=self.settings.display_group_rows,
         )
-        self.scope_page = ScopePage(self.project, self.storage)
-        self.scope_page.output_path = self.output_path
         self.trend_page = TrendPage(self.project, self.storage)
         self.alarm_page = AlarmPage(self.storage)
         self.monitor_page = MonitorPage(self.storage)
@@ -459,7 +469,10 @@ class MainWindow(QMainWindow):
         self.dashboard_page.orderChanged.connect(self._on_dashboard_order)
         self.dashboard_page.groupLayoutChanged.connect(self._on_dashboard_group_rows)
         self.device_detail_page.writeRequested.connect(self._on_write_requested)
-        self.device_detail_page.backRequested.connect(lambda: self.nav.setCurrentRow(0))
+        self.device_detail_page.backRequested.connect(self._show_diagram)
+        self.device_detail_page.alarmRequested.connect(self._focus_alarm_device)
+        self.device_detail_page.scopeRequested.connect(self._open_point_in_scope)
+        self.device_detail_page.workbenchPointsRequested.connect(self._choose_workbench_points)
         for page in (self.dashboard_page, self.device_detail_page):
             page.editRequested.connect(self.open_point_dialog)
             page.contextRequested.connect(self.show_point_menu)
@@ -472,6 +485,15 @@ class MainWindow(QMainWindow):
         self.devices_page.exportCsvRequested.connect(lambda: self.export_csv())
         self.devices_page.importCsvRequested.connect(lambda: self.import_csv())
         self.devices_page.generateCsvRequested.connect(lambda: self.generate_csv_template())
+        self.devices_page.alarmRulesRequested.connect(self.open_alarm_rules)
+        self.alarm_page.configureRequested.connect(self.open_alarm_rules)
+        self.alarm_page.navigateRequested.connect(self._navigate_alarm)
+        self.alarm_page.acknowledgeRequested.connect(self._acknowledge_alarms)
+        self.alarm_page.resetRequested.connect(lambda event_id: self.engine and self.engine.reset_alarm(event_id))
+        self.alarm_page.shelvesChanged.connect(self._sync_alarm_shelves)
+        self.alarm_page.testClearRequested.connect(self._clear_alarm_tests)
+        self.alarm_page.countChanged.connect(self._alarm_count_changed)
+        self.alarm_page.set_devices([device.name for device in self.project.devices])
         # 报告生成：实时值/状态现取（读的是当前引擎），存盘后弹通知
         self.report_page.set_live_provider(self._report_live_data)
         self.report_page.set_output_dir_provider(self._report_output_dir)
@@ -517,15 +539,31 @@ class MainWindow(QMainWindow):
             pass  # 还没接过（构造中途）就当没这回事
         for page in self._page_widgets:
             self.stack.removeWidget(page)
-            page.setParent(None)
-            page.deleteLater()
+            if page is not self.scope_page:
+                page.setParent(None)
+                page.deleteLater()
         self._page_widgets = []
         self._create_pages()
         self._connect_page_signals()
         if 0 <= index < self.stack.count():
             self.stack.setCurrentIndex(index)
-        self._rebuild_pages()
-        self.scope_page.set_preferences(self.settings)
+        self._rebuild_pages(rebuild_scope=False)
+        self.scope_page.refresh_appearance()
+        if self.nav.currentRow() == 0 and self.project.home_view == "device":
+            self._show_home()
+
+    def _refresh_mini_scope_styles(self) -> None:
+        for mini in self.findChildren(MiniScopeWindow):
+            if mini.context.project is self.project:
+                mini.canvas.refresh_styles()
+
+    def _on_scope_curve_changed(self, pid: str) -> None:
+        self._dirty = True
+        self._update_title()
+        self._refresh_mini_scope_styles()
+        for card in self.findChildren(WaveCard):
+            if card.pid == pid:
+                card.update()
 
 
     def _build_menus(self) -> None:
@@ -640,6 +678,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         new_menu = file_menu.addMenu("新建 / 示例")
         self._menu_action(new_menu, "新建空白工程", self.new_blank_project)
+        self._menu_action(new_menu, "新建单设备调试工程", self.new_single_device_project)
         new_menu.addSeparator()
         for name in project_io.BUILTIN_SAMPLES:
             self._menu_action(
@@ -666,6 +705,7 @@ class MainWindow(QMainWindow):
             edit_menu, "导出参数表模板", self.generate_csv_template, "给同事照着填的空表"
         )
         self._menu_action(edit_menu, "导出参数表（当前点位）", self.export_csv)
+        self._menu_action(edit_menu, "报警规则…", self.open_alarm_rules)
         edit_menu.addSeparator()
         self._menu_action(
             edit_menu,
@@ -682,6 +722,10 @@ class MainWindow(QMainWindow):
 
         # ---- 选择：去哪个页面 / 看哪个点位
         select_menu = bar.addMenu("选择(&S)")
+        self._menu_action(select_menu, "主回路视图", self._show_diagram)
+        self._menu_action(select_menu, "设备工作台设为主页", lambda: self._set_home_view("device"))
+        self._menu_action(select_menu, "主回路设为主页", lambda: self._set_home_view("diagram"))
+        select_menu.addSeparator()
         for index, name in enumerate(NAV_ITEMS):
             self._menu_action(
                 select_menu,
@@ -744,8 +788,9 @@ class MainWindow(QMainWindow):
         # 采集控制只保留在「控制台」菜单，避免角落控件挡住菜单并造成按钮失效。
         # 右上角：通知铃铛 + 运行状态
         self.notifications = NotificationCenter(self)
+        self.notifications.alarmAction.connect(self._on_notice_alarm)
         self.mode_label = QLabel("未运行")
-        self.mode_label.setStyleSheet(f"color: {theme.TEXT_DIM}; padding-right: 10px;")
+        self._style_mode_label()
         self.corner_box = QWidget(bar)
         corner_row = QHBoxLayout(self.corner_box)
         corner_row.setContentsMargins(0, 0, 8, 0)
@@ -797,21 +842,25 @@ class MainWindow(QMainWindow):
     def _build_statusbar(self) -> None:
         self.status_device = QLabel("设备 0/0 在线")
         self.status_storage = QLabel("归档 0 条")
+        self.status_alarms = QPushButton("报警 0")
+        self.status_alarms.clicked.connect(lambda: self.nav.setCurrentRow(NAV_ITEMS.index("报警记录")))
         # 这里放的是完整工程路径，很长 —— 用会省略的标签，别让它把窗口顶宽
         self.status_path = ElidedLabel("")
         self.status_last = QLabel("就绪")
         # 现场对时间用得多：状态栏常驻一个时钟，做试验时不用切窗口看
         self.status_clock = QLabel("")
         self.status_clock.setToolTip("当前时间（右键或工具栏「工具 → 计时器与定时赋值」可以掐表）")
-        for widget in (self.status_device, self.status_storage, self.status_path, self.status_last):
-            widget.setStyleSheet(f"color: {theme.TEXT_DIM}; padding: 0 10px;")
-        self.status_clock.setStyleSheet(f"color: {theme.TEXT_DIM}; padding: 0 10px;")
         bar = self.statusBar()
         bar.addWidget(self.status_device)
         bar.addWidget(self.status_storage)
+        bar.addWidget(self.status_alarms)
         bar.addPermanentWidget(self.status_path, 1)
         bar.addPermanentWidget(self.status_last)
         bar.addPermanentWidget(self.status_clock)
+
+    def _style_mode_label(self) -> None:
+        color = theme.QUALITY_GOOD if self.engine is not None and self.engine.running else theme.TEXT_DIM
+        self.mode_label.setStyleSheet(f"color: {color}; padding-right: 10px;")
 
     def _connect_bridge(self) -> None:
         self.bridge.tagsUpdated.connect(self._on_tags)
@@ -858,6 +907,8 @@ class MainWindow(QMainWindow):
 
     def _detach_storage(self) -> None:
         self.purge_timer.stop()
+        if hasattr(self, "alarm_page"):
+            self.alarm_page.set_storage(None)
         if self.storage is not None:
             self.storage.stop()
             self.storage = None
@@ -906,6 +957,7 @@ class MainWindow(QMainWindow):
         self.bridge.attach(self.engine)
         # 脚本接口接上同一个引擎：引擎回调照常喂界面，同时往 API 事件总线发一份
         self.api_plant.attach_engine(self.engine)
+        self.engine.restore_alarms()
 
     def start_engine(self) -> None:
         if self.engine is None or self.engine.running:
@@ -914,7 +966,7 @@ class MainWindow(QMainWindow):
         self.action_start.setEnabled(False)
         self.action_stop.setEnabled(True)
         self.mode_label.setText("采集中")
-        self.mode_label.setStyleSheet(f"color: {theme.ACCENT}; padding-right: 10px;")
+        self._style_mode_label()
         active = self.engine.running_channels()
         if active:
             self._log_status(f"采集已启动（{len(active)} 条通道运行）")
@@ -933,7 +985,7 @@ class MainWindow(QMainWindow):
         self.action_start.setEnabled(True)
         self.action_stop.setEnabled(False)
         self.mode_label.setText("已停止")
-        self.mode_label.setStyleSheet(f"color: {theme.TEXT_DIM}; padding-right: 10px;")
+        self._style_mode_label()
         self._log_status("采集已停止")
         self.device_detail_page.refresh_status_hint()
 
@@ -972,12 +1024,72 @@ class MainWindow(QMainWindow):
 
     def _on_alarm(self, event) -> None:
         self.alarm_page.on_alarm(event)
+        if getattr(event, "transition", "raised") in ("ready", "resumed"):
+            return
         self._log_status(event.message)
+        prefix = "测试 · " if getattr(event, "source", "runtime") == "test" else ""
         if event.active:
-            level = "critical" if event.level == "critical" else "warning"
-            self.notify(level, f"{event.device} 报警", event.message)
+            self.notifications.add(
+                event.level, f"{prefix}{event.device} 报警", event.message,
+                alarm_device=event.device, alarm_event_id=getattr(event, "event_id", ""),
+            )
+            if self.settings.alarm_sound and os.name == "nt" and event.level in ("warning", "critical"):
+                import winsound
+                winsound.MessageBeep(winsound.MB_ICONHAND if event.level == "critical" else winsound.MB_ICONEXCLAMATION)
         else:
-            self.notify("info", "报警复位", event.message)
+            self.notify("info", f"{prefix}报警复位", event.message)
+
+    def open_alarm_rules(self, pid="") -> None:
+        dialog = AlarmRulesDialog(
+            self.project, self._alarm_rules_changed,
+            lambda device, point, value: self.engine and self.engine.test_alarm_value(device, point, value),
+            self, pid if isinstance(pid, str) else "",
+        )
+        fit_to_available_screen(dialog)
+        dialog.exec()
+
+    def _alarm_rules_changed(self) -> None:
+        self._dirty = True
+        self._update_title()
+        self.devices_page.refresh_tree()
+
+    def _navigate_alarm(self, action, row) -> None:
+        if action == "point":
+            self.open_point_dialog(row["pid"])
+        elif action == "device":
+            self.show_device_detail(row["device"])
+        else:
+            self.nav.setCurrentRow(NAV_ITEMS.index("历史趋势"))
+            self.trend_page.show_alarm_period(row["pid"], row["ts"], row.get("clear_ts"))
+
+    def _acknowledge_alarms(self, ids, operator, note) -> None:
+        if self.engine is not None:
+            self.engine.acknowledge_alarms(ids, operator, note)
+
+    def _sync_alarm_shelves(self) -> None:
+        if self.storage is not None and self.engine is not None:
+            self.engine.alarms.set_shelves(self.storage.alarm_shelves())
+
+    def _clear_alarm_tests(self) -> None:
+        if self.engine is not None:
+            self.engine.test_alarms.clear()
+        if self.storage is not None:
+            self.storage.purge_test_alarms()
+
+    def _alarm_count_changed(self, count, unacked) -> None:
+        if hasattr(self, "status_alarms"):
+            self.status_alarms.setText(f"报警 {count}（未确认 {unacked}）")
+        rows = self.alarm_page.active_alarms()
+        grouped = {}
+        for record in rows:
+            if not record["acked"]:
+                grouped.setdefault(record["device"], []).append(record["level"])
+        self.devices_page.set_alarm_badges(grouped)
+        self.overview_page.canvas.set_alarm_badges(grouped)
+        if not self.device_detail_page.workbench.isHidden():
+            name = self.device_detail_page.device_name
+            recent = self.storage.query_alarms(limit=12, devices=(name,), source="runtime") if self.storage else []
+            self.device_detail_page.update_workbench_alarms(recent or [r for r in rows if r["device"] == name])
 
     def notify(self, level: str, title: str, text: str = "") -> None:
         """往右上角通知中心加一条（故障/报警级别会让红点闪烁）。"""
@@ -1020,6 +1132,9 @@ class MainWindow(QMainWindow):
         if isinstance(data, tuple) and len(data) == 2:
             kind, value = data
             if kind == "page":
+                if int(value) == 0:
+                    self._show_home()
+                    return
                 page = self.stack.widget(int(value))
                 if page is not None:
                     self.stack.setCurrentWidget(page)
@@ -1172,6 +1287,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "提示", f"页面「{target}」不存在")
         elif action == "point":
             self._open_point_in_scope(target)
+        elif action == "alarm":
+            self._focus_alarm_device(target)
         else:
             QMessageBox.information(self, "提示", f"节点未配置跳转行为（action={action}）")
 
@@ -1181,6 +1298,70 @@ class MainWindow(QMainWindow):
         self.nav.setCurrentRow(-1)  # 取消导航高亮，避免误导
         if self.device_detail_page.table.rowCount() == 0:
             self._log_status(f"设备「{device_name}」没有点位")
+
+    def _scope_view_changed(self) -> None:
+        self._dirty = True
+        self._update_title()
+
+    def _focus_alarm_device(self, name: str) -> None:
+        self.nav.setCurrentRow(NAV_ITEMS.index("报警记录"))
+        self.alarm_page.focus_device(name)
+
+    def _on_notice_alarm(self, device: str, event_id: str, acknowledge: bool) -> None:
+        self._focus_alarm_device(device)
+        if acknowledge:
+            self.alarm_page.confirm_event(event_id)
+
+    def _show_diagram(self) -> None:
+        self.nav.setCurrentRow(0)
+        self.stack.setCurrentWidget(self.overview_page)
+
+    def _set_home_view(self, mode: str) -> None:
+        if mode == "device" and len(self.project.devices) != 1:
+            self._log_status("设备工作台主页适用于只有一台设备的工程")
+            return
+        self.project.home_view = mode
+        self._dirty = True
+        self.nav.setCurrentRow(0)
+        self._show_home()
+        self._update_title()
+
+    def _show_home(self) -> None:
+        if self.project.home_view != "device" or len(self.project.devices) != 1:
+            self.stack.setCurrentWidget(self.overview_page)
+            if len(self.project.devices) == 1 and hasattr(self, "status_last"):
+                self.status_last.setText("单设备工程可在「选择」中切换设备工作台")
+            return
+        device = self.project.devices[0]
+        tags = self.engine.tags.snapshot() if self.engine else {}
+        recent = self.storage.query_alarms(limit=12, devices=(device.name,), source="runtime") if self.storage else []
+        self.device_detail_page.show_workbench(device, self.project.workbench_points, tags, recent)
+        self.stack.setCurrentWidget(self.device_detail_page)
+
+    def _choose_workbench_points(self) -> None:
+        device = self.project.device(self.device_detail_page.device_name)
+        if device is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("选择关键实时值（最多 12 项）")
+        layout = QVBoxLayout(dialog)
+        points = QListWidget()
+        for point in device.points:
+            key = point_id(device.name, point.name)
+            item = QListWidgetItem(point.title, points)
+            item.setData(Qt.UserRole, key)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if key in self.project.workbench_points else Qt.Unchecked)
+        layout.addWidget(points)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.Accepted:
+            self.project.workbench_points = [points.item(i).data(Qt.UserRole) for i in range(points.count())
+                                             if points.item(i).checkState() == Qt.Checked][:12]
+            self._scope_view_changed()
+            self._show_home()
 
     # -------------------------------------------------- 点位操作（双击 / 右键）
 
@@ -1233,6 +1414,7 @@ class MainWindow(QMainWindow):
         dialog.periodicRequested.connect(self._start_periodic)
         dialog.periodicStopRequested.connect(self._stop_periodic)
         dialog.definitionRequested.connect(self._reveal_point_definition)
+        dialog.alarmRequested.connect(self.open_alarm_rules)
         dialog.finished.connect(self._on_point_dialog_closed)
         self._point_dialog = dialog
         fit_to_available_screen(dialog)
@@ -1905,21 +2087,25 @@ class MainWindow(QMainWindow):
         rows_text = "　|　".join("、".join(row) for row in rows if row)
         self._log_status(f"分组位置已更新：{rows_text}")
 
-    def _rebuild_pages(self) -> None:
+    def _rebuild_pages(self, *, rebuild_scope: bool = True) -> None:
         """工程对象换掉（或整体改动）后，让各页面重新绑定。"""
         self.overview_page.set_project(self.project, self.paths.config_dir or self.paths.root)
         self.dashboard_page.rebuild(self.project)
-        self.scope_page.set_project(self.project)
-        self.scope_page.set_preferences(self.settings)
+        if rebuild_scope:
+            self.scope_page.set_project(self.project)
+            self.scope_page.set_preferences(self.settings)
         self.trend_page.set_project(self.project)
         self.monitor_page.set_channels([c.name for c in self.project.channels])
         self.devices_page.set_project(self.project)
+        self.alarm_page.set_devices([device.name for device in self.project.devices])
         self.report_page.set_project(self.project)
         self.device_detail_page.set_project(self.project)
 
     def _on_project_edited(self) -> None:
         self._dirty = True
         self._rebuild_pages()
+        if self.nav.currentRow() == 0:
+            self._show_home()
         self._update_title()
 
     # -------------------------------------------------- 设置
@@ -1996,7 +2182,9 @@ class MainWindow(QMainWindow):
     def _refresh_appearance(self) -> None:
         """外观变了：重套样式表并**整页重造**（页面里不少颜色是构造时写进内联样式的）。"""
         self.setStyleSheet(theme.STYLESHEET)
+        self._style_mode_label()
         self._recreate_pages()
+        self._refresh_mini_scope_styles()
         self._rebuild_keypad_dock()
 
     def _on_system_scheme_changed(self) -> None:
@@ -2016,6 +2204,7 @@ class MainWindow(QMainWindow):
         # 对话框在副本上改，确定后把结果拷回原对象 ——
         # 保持对象身份不变，其他页面（示波器等）持有的引用才知道设置变了。
         history_auto_before = bool(getattr(self.settings, "params_history_auto", True))
+        scope_defaults = (self.settings.scope_timebase_s, self.settings.scope_show_all_points)
         for name, value in dialog.settings.to_dict().items():
             setattr(self.settings, name, value)
 
@@ -2027,7 +2216,8 @@ class MainWindow(QMainWindow):
             self.engine.reconnect_interval_s = self.settings.reconnect_interval_s
             self.engine.write_timeout_s = self.settings.write_timeout_s
         self._sync_purge_timer()
-        self.scope_page.set_preferences(self.settings)
+        if scope_defaults != (self.settings.scope_timebase_s, self.settings.scope_show_all_points):
+            self.scope_page.set_preferences(self.settings)
 
         # 面板里可能移除了持续发送配置，正在发的那条要跟着停
         if self.engine is not None:
@@ -2052,7 +2242,9 @@ class MainWindow(QMainWindow):
                 self.status_path.setText(self.paths.summary())
 
         self._dirty = True
-        self._rebuild_pages()
+        self._rebuild_pages(rebuild_scope=False)
+        if self.nav.currentRow() == 0:
+            self._show_home()
         self._update_title()
         # 刚打开「自动留底」：把内存里已有的历史整份写进工程文件夹
         if self.settings.params_history_auto and not history_auto_before:
@@ -2077,10 +2269,12 @@ class MainWindow(QMainWindow):
         # 按键面板同理：旧工程的点位在新工程里可能根本不存在
         self._rebuild_keypad_dock()
         self._dirty = False
+        self.nav.setCurrentRow(0)
+        self._show_home()
         self.action_start.setEnabled(True)
         self.action_stop.setEnabled(False)
         self.mode_label.setText("未运行")
-        self.mode_label.setStyleSheet(f"color: {theme.TEXT_DIM}; padding-right: 10px;")
+        self._style_mode_label()
         self._update_title()
         self.status_path.setText(self.paths.summary())
         self._remember_project_path()
@@ -2171,7 +2365,7 @@ class MainWindow(QMainWindow):
             return
         self.devices_page.apply_form()
         export_csv = True
-        if csv_table.csv_differs_from_disk(self.project, self.paths.csv_file):
+        if project_store.csv_has_external_edits(self.project, self.paths):
             choice = QMessageBox.question(
                 self,
                 "参数表已被外部修改",
@@ -2414,6 +2608,9 @@ class MainWindow(QMainWindow):
 
     def new_blank_project(self) -> None:
         self._new_from(project_io.blank_project(), "空白工程")
+
+    def new_single_device_project(self) -> None:
+        self._new_from(project_io.single_device_project(), "单设备调试")
 
     def load_sample(self, name: str) -> None:
         builder = project_io.BUILTIN_SAMPLES.get(name)

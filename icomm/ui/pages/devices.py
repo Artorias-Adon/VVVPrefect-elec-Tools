@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
@@ -142,6 +143,7 @@ class DevicesPage(QWidget):
     exportCsvRequested = Signal()
     importCsvRequested = Signal()
     generateCsvRequested = Signal()
+    alarmRulesRequested = Signal(str)
 
     def __init__(self, project: Project, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -149,6 +151,7 @@ class DevicesPage(QWidget):
         self._current: tuple[str, Any, Any] | None = None  # (kind, parent, obj)
         self._editors: dict[str, tuple[QWidget, str, Any]] = {}
         self._rebuilding = False
+        self._alarm_badges = {}
         #: 当前点位的「寄存器区」可选项与驱动的填写说明（建表单时按通道驱动算）
         self._point_areas_now: list[tuple[str, str]] = []
         self._point_hint_now: str = ""
@@ -165,6 +168,7 @@ class DevicesPage(QWidget):
             ("新增点位", self.add_point),
             ("复制点位", self.duplicate_point),
             ("删除选中", self.remove_selected),
+            ("报警规则…", self._request_alarm_rules),
         ):
             button = QPushButton(text)
             button.clicked.connect(slot)
@@ -223,9 +227,32 @@ class DevicesPage(QWidget):
 
     # -------------------------------------------------- 树
 
+    def _request_alarm_rules(self) -> None:
+        if self._current and self._current[0] == "point":
+            _, device, point = self._current
+            self.alarmRulesRequested.emit(point_id(device.name, point.name))
+        else:
+            self.alarmRulesRequested.emit("")
+
     def set_project(self, project: Project) -> None:
         self.project = project
         self.refresh_tree()
+
+    def set_alarm_badges(self, badges) -> None:
+        self._alarm_badges = badges
+        for item in self._iter_items():
+            key = item.data(0, Qt.UserRole)
+            if not key or key[0] != "device":
+                continue
+            device = self.project.device(key[2])
+            if device is None:
+                continue
+            levels = badges.get(device.name, [])
+            item.setText(0, f"{device.name}  ●{len(levels)}" if levels else device.name)
+            level = "critical" if "critical" in levels else "warning"
+            from PySide6.QtGui import QColor
+            item.setForeground(0, QColor(theme.ALARM_LEVELS[level]) if levels else
+                               QColor(theme.TEXT if device.enabled else theme.TEXT_DIM))
 
     def refresh_tree(self) -> None:
         """重建整棵树，并保留展开状态与当前选中。
@@ -649,6 +676,21 @@ class DevicesPage(QWidget):
     def apply_form(self) -> bool:
         if self._current is None:
             return False
+        kind, _, point = self._current
+        if kind == "point":
+            try:
+                values = {}
+                for key, (widget, editor_kind, payload) in self._editors.items():
+                    if payload is not point.alarm:
+                        continue
+                    value = self._read_editor(widget, editor_kind)
+                    if editor_kind == "optfloat" and widget.text().strip() and value is None:
+                        raise ValueError("报警限值必须是数字或留空")
+                    values[key] = coerce_value(value, editor_kind)
+                replace(point.alarm, **values).validate(point)
+            except (TypeError, ValueError) as exc:
+                QMessageBox.warning(self, "检查报警限值", str(exc))
+                return False
         self._apply_editors()
         self.refresh_tree()
         self.projectChanged.emit()

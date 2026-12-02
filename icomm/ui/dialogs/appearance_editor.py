@@ -12,7 +12,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
@@ -150,8 +151,6 @@ class ColorButton(QPushButton):
 
 
 def _to_qcolor(colour: str):
-    from PySide6.QtGui import QColor
-
     color = QColor(colour)
     return color if color.isValid() else QColor("#808080")
 
@@ -163,6 +162,24 @@ def _readable_on(colour: str) -> str:
     return "#1b1f24" if luminance > 0.55 else "#ffffff"
 
 
+def _palette_icon(palette: Palette) -> QIcon:
+    """在主题自己的画布底色上预览前三条曲线。"""
+    pixmap = QPixmap(96, 32)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(QColor(palette.border))
+    painter.setBrush(QColor(palette.canvas_bg))
+    painter.drawRoundedRect(QRectF(0.5, 0.5, 47, 15), 4, 4)
+    painter.setPen(Qt.NoPen)
+    for index, colour in enumerate(palette.series[:3]):
+        painter.setBrush(QColor(colour))
+        painter.drawRoundedRect(QRectF(5 + 13 * index, 5, 12, 6), 2, 2)
+    painter.end()
+    return QIcon(pixmap)
+
+
 class AppearanceEditor(QWidget):
     """界面外观设置（实时预览）。"""
 
@@ -172,6 +189,8 @@ class AppearanceEditor(QWidget):
                  base_dir: str = "") -> None:
         super().__init__(parent)
         self._appearance = appearance.copy() if hasattr(appearance, "copy") else appearance
+        if not self._appearance.palette.series:
+            self._appearance.palette.series = Palette().series
         self._loading = False
         self._base_dir = base_dir
         self._colour_buttons: dict[str, ColorButton] = {}
@@ -193,7 +212,7 @@ class AppearanceEditor(QWidget):
         bottom.addWidget(reset)
         bottom.addStretch(1)
         self.hint = QLabel("改动立即预览，按「取消」可整页还原。")
-        self.hint.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        self.hint.setProperty("appearanceHint", True)
         bottom.addWidget(self.hint)
         root.addLayout(bottom)
 
@@ -207,20 +226,14 @@ class AppearanceEditor(QWidget):
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         form.setSpacing(8)
 
-        row = QHBoxLayout()
-        row.setSpacing(6)
         self.preset_combo = QComboBox()
-        for name in theme.preset_names():
-            self.preset_combo.addItem(name, name)
+        self.preset_combo.setIconSize(QSize(48, 16))
+        self.preset_combo.setToolTip("色样显示各主题的画布底色和前三条曲线的颜色")
+        for name, palette in theme.PRESETS.items():
+            self.preset_combo.addItem(_palette_icon(palette), name, name)
         self.preset_combo.addItem("自定义", "自定义")
         self.preset_combo.currentIndexChanged.connect(self._on_preset)
-        row.addWidget(self.preset_combo, 1)
-        self.preset_note = QLabel("整套配色一次换好")
-        self.preset_note.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
-        row.addWidget(self.preset_note)
-        wrapper = QWidget()
-        wrapper.setLayout(row)
-        form.addRow("配色主题", wrapper)
+        form.addRow("配色主题", self.preset_combo)
 
         follow_row = QHBoxLayout()
         follow_row.setSpacing(6)
@@ -234,7 +247,7 @@ class AppearanceEditor(QWidget):
         self.follow_box.toggled.connect(self._on_follow_system)
         follow_row.addWidget(self.follow_box)
         self.follow_note = QLabel("")
-        self.follow_note.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        self.follow_note.setProperty("appearanceHint", True)
         follow_row.addWidget(self.follow_note, 1)
         follow_wrapper = QWidget()
         follow_wrapper.setLayout(follow_row)
@@ -265,7 +278,7 @@ class AppearanceEditor(QWidget):
         self.density_combo.currentIndexChanged.connect(self._on_density)
         density_row.addWidget(self.density_combo)
         self.density_note = QLabel("紧凑适合小屏多看点，宽松适合触摸屏")
-        self.density_note.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        self.density_note.setProperty("appearanceHint", True)
         density_row.addWidget(self.density_note, 1)
         density_wrapper = QWidget()
         density_wrapper.setLayout(density_row)
@@ -282,7 +295,7 @@ class AppearanceEditor(QWidget):
         load.clicked.connect(lambda _checked=False: self.import_theme())
         file_row.addWidget(load)
         self.file_note = QLabel("配色是纯 JSON，可以手改两个颜色再发出去")
-        self.file_note.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        self.file_note.setProperty("appearanceHint", True)
         file_row.addWidget(self.file_note, 1)
         file_wrapper = QWidget()
         file_wrapper.setLayout(file_row)
@@ -342,7 +355,7 @@ class AppearanceEditor(QWidget):
         base = getattr(self, "_base_dir", "")
         return base or "."
 
-    def _build_colour_group(self, _group: str, entries: list[tuple[str, str]]) -> QWidget:
+    def _build_colour_group(self, group: str, entries: list[tuple[str, str]]) -> QWidget:
         """一组颜色按钮。条目多时放进滚动区，免得窗口被撑高。"""
         inner = QWidget()
         grid = QGridLayout(inner)
@@ -353,7 +366,6 @@ class AppearanceEditor(QWidget):
         for index, (field, label) in enumerate(entries):
             column = (index % 2) * 2
             name = QLabel(label)
-            name.setStyleSheet(f"color: {theme.TEXT};")
             grid.addWidget(name, index // 2, column)
 
             button = ColorButton(field, getattr(self._appearance.palette, field))
@@ -362,6 +374,17 @@ class AppearanceEditor(QWidget):
             )
             self._colour_buttons[field] = button
             grid.addWidget(button, index // 2, column + 1)
+        if group == "绘图区":
+            row = (len(entries) + 1) // 2
+            self.series_combo = QComboBox()
+            self.series_combo.setAccessibleName("自动曲线配色")
+            self.series_combo.setToolTip("未指定颜色的曲线依次使用这些颜色，用完后从第一色开始")
+            self.series_button = ColorButton("自动曲线配色", theme.series_color(0))
+            self.series_combo.currentIndexChanged.connect(self._show_series_color)
+            self.series_button.colorChanged.connect(self._on_series_color)
+            grid.addWidget(QLabel("自动曲线配色"), row, 0)
+            grid.addWidget(self.series_combo, row, 1)
+            grid.addWidget(self.series_button, row, 2)
         grid.setColumnStretch(3, 1)
 
         scroll = QScrollArea()
@@ -372,19 +395,34 @@ class AppearanceEditor(QWidget):
 
     # -------------------------------------------------- 载入/回写
 
+    def _select_palette(self) -> None:
+        palette = self._appearance.palette
+        custom = self.preset_combo.findData("自定义")
+        self.preset_combo.setItemIcon(custom, _palette_icon(palette))
+        name = theme.resolve_preset(palette.name)
+        if name in theme.PRESETS:
+            palette.name = name
+            self.preset_combo.setCurrentIndex(self.preset_combo.findData(name))
+        else:
+            # 外部配色可能有自己的名字，导出时继续沿用。
+            self.preset_combo.setCurrentIndex(custom)
+
     def _load_values(self) -> None:
         self._loading = True
         try:
             palette = self._appearance.palette
-            # 老设置里可能存着改名前（或别的产品名）的主题名，先收敛到现存的键
-            index = self.preset_combo.findData(theme.resolve_preset(palette.name))
-            if index >= 0:
-                self.preset_combo.setCurrentIndex(index)
-                palette.name = self.preset_combo.currentData()
+            self._select_palette()
             self.follow_box.setChecked(bool(self._appearance.follow_system))
             self._sync_follow_state()
             for field, button in self._colour_buttons.items():
                 button.set_colour(getattr(palette, field))
+            selected = self.series_combo.currentIndex()
+            self.series_combo.clear()
+            for index, color in enumerate(palette.series):
+                self.series_combo.addItem(f"第 {index + 1} 色")
+                self.series_combo.setItemData(index, QColor(color), Qt.DecorationRole)
+            self.series_combo.setCurrentIndex(max(0, min(selected, len(palette.series) - 1)))
+            self._show_series_color()
             self.size_box.setValue(self._appearance.font_size)
             index = self.font_combo.findData(self._appearance.font_family)
             if index < 0:
@@ -434,7 +472,6 @@ class AppearanceEditor(QWidget):
         self.color_tabs.setEnabled(not following)
         if not following:
             self.follow_note.setText("")
-            self.preset_note.setText("整套配色一次换好")
             return
         scheme = theme.system_color_scheme()
         used = theme.follow_system_preset(scheme)
@@ -442,7 +479,6 @@ class AppearanceEditor(QWidget):
             f"当前系统：{'深色' if scheme == theme.SCHEME_DARK else '浅色'} → {used}"
             f"（手选的是「{self._appearance.palette.name}」，关掉跟随会还回来）"
         )
-        self.preset_note.setText("跟随系统时由系统偏好决定")
 
     def _on_follow_system(self, checked: bool) -> None:
         if self._loading:
@@ -477,13 +513,29 @@ class AppearanceEditor(QWidget):
         if self._loading:
             return
         setattr(self._appearance.palette, field, colour)
+        self._mark_custom()
+
+    def _show_series_color(self) -> None:
+        index = self.series_combo.currentIndex()
+        if index >= 0:
+            self.series_button.set_colour(self._appearance.palette.series[index])
+
+    def _on_series_color(self, colour: str) -> None:
+        index = self.series_combo.currentIndex()
+        if index < 0 or self._loading:
+            return
+        colors = list(self._appearance.palette.series)
+        colors[index] = colour
+        self._appearance.palette.series = tuple(colors)
+        self.series_combo.setItemData(index, QColor(colour), Qt.DecorationRole)
+        self._mark_custom()
+
+    def _mark_custom(self) -> None:
         # 手改颜色后主题名不再准确，标成"自定义"，避免下拉框骗人
         self._appearance.palette.name = "自定义"
         self._loading = True
         try:
-            index = self.preset_combo.findData("自定义")
-            if index >= 0:
-                self.preset_combo.setCurrentIndex(index)
+            self._select_palette()
         finally:
             self._loading = False
         self._emit()

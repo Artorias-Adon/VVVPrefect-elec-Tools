@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -37,7 +38,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...core import diagram_lib
-from ...core.models import DiagramDef, DiagramLink, DiagramNode
+from ...core.models import DiagramDef, DiagramLink, DiagramNode, point_id
 from .. import theme
 from ..spin import no_arrows
 from ..pages.overview import DiagramCanvas
@@ -115,6 +116,9 @@ class DiagramEditWindow(QWidget):
         add.setObjectName("primary")
         add.clicked.connect(lambda _checked=False: self.add_symbol())
         layout.addWidget(add)
+        generated = QPushButton("从设备生成节点…")
+        generated.clicked.connect(self.add_device_node)
+        layout.addWidget(generated)
         return box
 
     def _build_preview(self) -> QWidget:
@@ -547,6 +551,29 @@ class DiagramEditWindow(QWidget):
         self.refresh_nodes()
         self.node_list.setCurrentRow(len(self.diagram.nodes) - 1)
         self.status.setText(f"已添加「{label}」—— 在预览里拖动它调整位置")
+
+    def add_device_node(self) -> None:
+        devices = {device.name: device for device in self.context.project.devices}
+        if not devices:
+            return
+        name, ok = QInputDialog.getItem(self, "生成设备节点", "设备", list(devices), 0, False)
+        if not ok:
+            return
+        scalar = [point for point in devices[name].points if not point.is_array]
+        choices = ["无附加值", *(f"{point.title} ({point.name})" for point in scalar)]
+        label, ok = QInputDialog.getItem(self, "生成值标签", "叠加实时值", choices, 0, False)
+        if not ok:
+            return
+        point = scalar[choices.index(label) - 1] if label != choices[0] else None
+        key, _, _ = diagram_lib.suggest_label("dsp", [node.id for node in self.diagram.nodes])
+        x, y = diagram_lib.auto_layout(len(self.diagram.nodes) + 1)[-1]
+        self.diagram.nodes.append(DiagramNode(
+            key, symbol="dsp", label=name, action="device", target=name, x=x, y=y,
+            value_point=point_id(name, point.name) if point else "", unit=point.unit if point else "",
+        ))
+        self._dirty = True
+        self.refresh_all()
+        self.node_list.setCurrentRow(len(self.diagram.nodes) - 1)
 
     def remove_node(self) -> None:
         index = self.selected_index()

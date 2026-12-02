@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import theme
+from ..scope_canvas import scope_palette_indices
 from ..widgets import GaugeWidget, LampWidget, StatusBadge, ValueCard, WaveCard
 
 #: 每个分组内的列数（独占一行时）
@@ -251,6 +252,7 @@ class DashboardPage(QWidget):
 
     def rebuild(self, project) -> None:
         self.project = project
+        self._palette_indices = scope_palette_indices(project)
         self._items.clear()
         self._badges.clear()
         self._group_entries.clear()
@@ -501,7 +503,7 @@ class DashboardPage(QWidget):
         elif point.display == "lamp" and not point.is_array:
             widget = LampWidget(pid, point)
         elif point.is_array or point.display == "wave":
-            card = WaveCard(pid, point)
+            card = WaveCard(pid, point, palette_index=self._palette_indices[pid])
             card.doubleClicked.connect(self.waveActivated.emit)
             widget = card
         else:

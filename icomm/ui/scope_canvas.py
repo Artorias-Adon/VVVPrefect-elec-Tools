@@ -22,9 +22,10 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPixmap, QPixmapCache, QPolygonF
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
+from ..core.models import DeviceDef, PointDef, Project, ScopeChannelView, point_id
 from . import theme
 
 #: 屏幕分格数（横向 10 格、纵向 8 格，与真实示波器习惯一致）
@@ -37,6 +38,48 @@ RollingStats = tuple[list[WaveSegment], int, float, float]
 
 TRIGGER_MODES = ("auto", "normal", "single")
 TRIGGER_EDGES = ("rising", "falling")
+
+_PEN_STYLES = {
+    "solid": Qt.SolidLine, "dash": Qt.DashLine, "dot": Qt.DotLine, "dashdot": Qt.DashDotLine,
+}
+
+
+def curve_pen(color: str, width: float, style: str) -> QPen:
+    return QPen(QColor(color), width, _PEN_STYLES.get(style, Qt.SolidLine))
+
+
+def point_curve_color(point: PointDef, default_color: str) -> str:
+    color = point.scope_color
+    return color if isinstance(color, str) and color and QColor(color).isValid() else default_color
+
+
+def curve_swatch(pen: QPen, width: int = 36, height: int = 16) -> QPixmap:
+    key = f"scope/{theme.CANVAS_BG}/{pen.color().rgba()}/{pen.widthF()}/{pen.style().value}/{width}/{height}"
+    cached = QPixmapCache.find(key)
+    if cached is not None:
+        return cached
+    pixmap = QPixmap(width * 2, height * 2)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(QColor(theme.CANVAS_BG))
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(pen)
+    painter.drawLine(QPointF(3, height / 2), QPointF(width - 3, height / 2))
+    painter.end()
+    QPixmapCache.insert(key, pixmap)
+    return pixmap
+
+
+def scope_palette_indices(project: Project) -> dict[str, int]:
+    """为新增通道分配色号，已分配的色号跟随工程保存。"""
+    indices = project.scope_view.palette
+    next_index = max(indices.values(), default=-1) + 1
+    pids = [point_id(d.name, p.name) for d, p in project.scope_points()]
+    for pid in [*pids, *project.all_point_ids()]:
+        if pid not in indices:
+            indices[pid] = next_index
+            next_index += 1
+    return indices
 
 
 def format_seconds(value: float) -> str:
@@ -91,6 +134,38 @@ class ScopeChannel:
     last_value: float | None = None
     frames: deque[WaveFrame] = field(default_factory=deque)
     buffered_samples: int = 0
+    palette_index: int | None = None
+    line_width: float = 0.0
+    line_style: str = "solid"
+    point: PointDef | None = field(default=None, repr=False, compare=False)
+    view: ScopeChannelView = field(default_factory=ScopeChannelView)
+    digital_bit: int | None = None
+    parent_pid: str = ""
+    digital: bool = False
+    received_ts: float = 0.0
+
+    @classmethod
+    def from_point(cls, device: DeviceDef, point: PointDef, index: int) -> "ScopeChannel":
+        channel = cls(
+            pid=point_id(device.name, point.name), name=f"{device.name}.{point.title}",
+            unit=point.unit, visible=bool(point.scope or point.is_array),
+            kind="array" if point.is_array else "scalar", decimals=point.decimals,
+            sample_interval_us=point.sample_interval_us, palette_index=index, point=point,
+        )
+        channel.refresh_style()
+        return channel
+
+    def refresh_style(self) -> None:
+        if self.palette_index is None:
+            return
+        self.color = theme.series_color(self.palette_index)
+        if self.point is not None:
+            self.color = point_curve_color(self.point, self.color)
+            self.line_width = self.point.scope_line_width
+            self.line_style = self.point.scope_line_style
+
+    def pen(self, default_width: float = 1.6) -> QPen:
+        return curve_pen(self.color, self.line_width or default_width, self.line_style)
 
     def buffer_wave(self, ts: float) -> None:
         if not self.values or not self.sample_interval_us or (self.frames and ts <= self.frames[-1][0]):
@@ -117,6 +192,7 @@ class ScopeCanvas(QWidget):
 
     cursorMoved = Signal(float, float)  # (cursor_a_x, cursor_b_x) 归一化 0..1
     timebaseChanged = Signal(float)  # 当前"秒/格"（滚轮缩放后同步回下拉）
+    channelMoved = Signal(str, float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -127,6 +203,8 @@ class ScopeCanvas(QWidget):
         self.trigger_edge = "rising"
         self.trigger_level = 0.0
         self.trigger_pid = ""
+        self.trigger_position = 0.0
+        self.view_mode = "shared"
         self.y_min: float | None = None
         self.y_max: float | None = None
         self.cursor_a = 0.25
@@ -139,9 +217,13 @@ class ScopeCanvas(QWidget):
         self._dragging: str | None = None
         #: 中键平移的锚点
         self._pan_anchor = 0.0
+        self._drag_channel = None
+        self._geometry = {}
+        self._decimated = False
         self.setMinimumHeight(240)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.ClickFocus)
 
     # -------------------------------------------------- 通道
 
@@ -160,6 +242,11 @@ class ScopeCanvas(QWidget):
     def visible_channels(self) -> list[ScopeChannel]:
         return [c for c in self.channels if c.visible]
 
+    def refresh_styles(self) -> None:
+        for channel in self.channels:
+            channel.refresh_style()
+        self.update()
+
     def channel(self, pid: str) -> ScopeChannel | None:
         for item in self.channels:
             if item.pid == pid:
@@ -170,6 +257,8 @@ class ScopeCanvas(QWidget):
     def mode(self) -> str:
         visible = self.visible_channels()
         if not visible:
+            return "array"
+        if self.view_mode == "lane" and any(channel.is_array for channel in visible):
             return "array"
         return "array" if visible[0].is_array else "scalar"
 
@@ -192,6 +281,7 @@ class ScopeCanvas(QWidget):
         if channel is None:
             return
         channel.values = values
+        channel.received_ts = timestamp
         if sample_interval_us:
             channel.sample_interval_us = sample_interval_us
         channel.last_value = values[0] if values else None
@@ -276,6 +366,25 @@ class ScopeCanvas(QWidget):
             # 右键留给上下文菜单，不再拿它放光标
             return
         ratio = self._ratio_at(event.position().x())
+        near_cursor = self.show_cursors and min(abs(ratio - self.cursor_a), abs(ratio - self.cursor_b)) < 0.012
+        if not near_cursor:
+            candidates = []
+            for channel in self.visible_channels():
+                if channel.view.locked or channel.pid not in self._geometry:
+                    continue
+                value = self._sample_at(channel, ratio)
+                if value is None:
+                    continue
+                area, low, high = self._geometry[channel.pid]
+                y = area.bottom() - area.height() * (value - low) / (high - low)
+                gap = abs(y - event.position().y())
+                if gap <= 9 and area.contains(event.position()):
+                    candidates.append((gap, channel))
+            if candidates:
+                channel = min(candidates, key=lambda entry: entry[0])[1]
+                self._drag_channel = channel, event.position().y(), channel.view.y_offset
+                self.setCursor(Qt.SizeVerCursor)
+                return
         self._dragging = self._cursor_hit(ratio)
         self.set_cursor(self._dragging, ratio)
 
@@ -286,6 +395,13 @@ class ScopeCanvas(QWidget):
             self._pan_anchor = event.position().x()
             return
         if event.buttons() & Qt.LeftButton:
+            if self._drag_channel is not None:
+                channel, start, offset = self._drag_channel
+                area, _, _ = self._geometry[channel.pid]
+                channel.view.y_offset = max(-1.0, min(1.0, offset + (start - event.position().y()) / area.height()))
+                self.setToolTip(f"{channel.name}　垂直偏移 {channel.view.y_offset:+.1%}")
+                self.update()
+                return
             ratio = self._ratio_at(event.position().x())
             if self._dragging is None:
                 self._dragging = self._cursor_hit(ratio)
@@ -298,6 +414,26 @@ class ScopeCanvas(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: item2
         self._dragging = None
+        if self._drag_channel is not None:
+            channel, _, _ = self._drag_channel
+            self._drag_channel = None
+            self.channelMoved.emit(channel.pid, channel.view.y_offset)
+            self.setCursor(Qt.ArrowCursor)
+
+    def keyPressEvent(self, event) -> None:  # noqa: item2
+        if event.key() == Qt.Key_Escape and self._drag_channel is not None:
+            channel, _, offset = self._drag_channel
+            self._drag_channel = None
+            channel.view.y_offset = offset
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+            event.accept()
+            return
+        callback = getattr(self, "shortcut_callback", None)
+        if callback and callback(event.key()):
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: item2
         """滚轮缩放时基：向上放大（每格时间变短），向下缩小。"""
@@ -388,7 +524,8 @@ class ScopeCanvas(QWidget):
 
     @staticmethod
     def _margins() -> tuple[int, int, int, int]:
-        return 72, 18, 16, 30  # left, right, top, bottom
+        # 最右边的时间刻度以网格线为中心，两侧各占 34px。
+        return 72, 34, 16, 30  # left, right, top, bottom
 
     def _plot_rect(self, margin) -> QRectF:
         left, right, top, bottom = margin
@@ -449,19 +586,16 @@ class ScopeCanvas(QWidget):
         plot = self._plot_rect(margin)
         visible = self.visible_channels()
 
-        if self.rolling:
+        if self.rolling and self.view_mode != "lane":
             visible = [channel for channel in visible if channel.is_array]
         rolling_data = self._rolling_data(visible) if self.rolling else {}
         extrema = [(low, high) for _, _, low, high in rolling_data.values()] if self.rolling else None
         y_range = self._y_range(visible, extrema)
-        self._draw_grid(painter, plot, visible, y_range)
+        self._geometry = {}
+        self._decimated = False
+        self._draw_grid(painter, plot, visible, y_range, self.view_mode != "lane")
         if visible:
-            if self.rolling:
-                self._draw_rolling(painter, plot, visible, rolling_data, y_range)
-            elif self.mode == "array":
-                self._draw_waveforms(painter, plot, visible, y_range)
-            else:
-                self._draw_trends(painter, plot, visible, y_range)
+            self._draw_channels(painter, plot, visible, rolling_data, y_range)
         else:
             painter.setPen(QPen(QColor(theme.TEXT_DIM)))
             font = QFont()
@@ -472,6 +606,53 @@ class ScopeCanvas(QWidget):
         if self.show_cursors:
             self._draw_cursors(painter, plot, visible)
         self._draw_legend(painter, plot, visible, rolling_data)
+
+    def _draw_channels(self, painter, plot, visible, rolling_data, shared_range) -> None:
+        lanes = self.view_mode == "lane"
+        height = plot.height() / len(visible)
+        for index, channel in enumerate(visible):
+            if not lanes and channel.is_array != (self.rolling or self.mode == "array"):
+                continue
+            area = QRectF(plot)
+            low, high = shared_range
+            if lanes:
+                area = QRectF(plot.left(), plot.top() + height * index, plot.width(), height)
+                entry = rolling_data.get(channel.pid) if channel.is_array else None
+                low, high = self._channel_range(channel, entry)
+                painter.setPen(QPen(QColor(theme.GRID_MAJOR)))
+                painter.drawLine(area.bottomLeft(), area.bottomRight())
+            span = (high - low) / channel.view.y_scale
+            mid = (low + high) / 2 - channel.view.y_offset * span
+            low, high = mid - span / 2, mid + span / 2
+            self._geometry[channel.pid] = area, low, high
+            painter.save()
+            painter.setClipRect(area)
+            if channel.is_array:
+                if self.rolling:
+                    self._draw_rolling(painter, area, [channel], rolling_data, (low, high))
+                else:
+                    self._draw_waveforms(painter, area, [channel], (low, high))
+            else:
+                self._draw_trends(painter, area, [channel], (low, high))
+            painter.restore()
+            if lanes and height > 20:
+                painter.setPen(QPen(QColor(channel.color)))
+                painter.drawText(QRectF(1, area.top(), plot.left() - 5, height),
+                                 Qt.AlignRight | Qt.AlignVCenter, f"{high:.4g}\n{low:.4g}")
+
+    @staticmethod
+    def _channel_range(channel: ScopeChannel, entry) -> tuple[float, float]:
+        if channel.digital:
+            return -0.2, 1.2
+        values = channel.values if channel.is_array else [value for _, value in channel.samples]
+        if entry is not None:
+            low, high = entry[2:4]
+        elif values:
+            low, high = min(values), max(values)
+        else:
+            return -1.0, 1.0
+        pad = max((high - low) * 0.12, 0.05)
+        return low - pad, high + pad
 
     # -------------------------------------------------- 网格与坐标
 
@@ -505,11 +686,13 @@ class ScopeCanvas(QWidget):
         for channel in self.channels:
             if channel.samples:
                 now = max(now, channel.samples[-1][0])
+        if self.view_mode == "lane" and self.mode == "array":
+            now = max((channel.received_ts for channel in self.visible_channels() if channel.is_array), default=now) or now
         if now <= 0:
             return 0.0, self.sec_per_div * DIV_X
         return now - self.sec_per_div * DIV_X, now
 
-    def _draw_grid(self, painter: QPainter, plot: QRectF, visible: list[ScopeChannel], y_range) -> None:
+    def _draw_grid(self, painter: QPainter, plot: QRectF, visible: list[ScopeChannel], y_range, shared=True) -> None:
         font = QFont()
         font.setPointSize(8)
         painter.setFont(font)
@@ -520,14 +703,14 @@ class ScopeCanvas(QWidget):
             x = plot.left() + plot.width() * index / DIV_X
             painter.setPen(pen_major if index % 5 == 0 else pen_minor)
             painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
-        for index in range(DIV_Y + 1):
+        for index in range(DIV_Y + 1) if shared else ():
             y = plot.top() + plot.height() * index / DIV_Y
             painter.setPen(pen_major if index % 4 == 0 else pen_minor)
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
 
         low, high = y_range
         painter.setPen(QPen(QColor(theme.TEXT_DIM)))
-        for index in range(DIV_Y + 1):
+        for index in range(DIV_Y + 1) if shared else ():
             y = plot.top() + plot.height() * index / DIV_Y
             value = high - (high - low) * index / DIV_Y
             painter.drawText(
@@ -566,7 +749,7 @@ class ScopeCanvas(QWidget):
                 painter.drawText(QRectF(x - 30, plot.bottom() + 4, 60, 16), Qt.AlignCenter, text)
 
         # 触发电平线
-        if not self.rolling and self.mode == "array" and visible and self.trigger_mode != "auto":
+        if shared and not self.rolling and self.mode == "array" and visible and self.trigger_mode != "auto":
             y = plot.bottom() - plot.height() * (self.trigger_level - low) / (high - low)
             if plot.top() <= y <= plot.bottom():
                 pen = QPen(QColor(theme.CURSOR_A), 1, Qt.DashLine)
@@ -593,11 +776,12 @@ class ScopeCanvas(QWidget):
             entry = rolling_data.get(channel.pid)
             if entry is None:
                 continue
-            painter.setPen(QPen(QColor(channel.color), 1))
+            painter.setPen(channel.pen(1))
             for origin, step, values, first, last in entry[0]:
                 indices = _wave_indices(values, first, last, (last - first) * step * x_scale)
+                self._decimated |= isinstance(indices, list)
                 points = QPolygonF([
-                    QPointF(right + (origin + index * step) * x_scale,
+                    QPointF(right + (origin + channel.view.time_offset_s + index * step) * x_scale,
                             bottom - (values[index] - low) * y_scale)
                     for index in indices
                 ])
@@ -617,7 +801,7 @@ class ScopeCanvas(QWidget):
                 continue
             triggered = self.trigger_mode in ("normal", "single")
             if triggered:
-                start = self._trigger_index(values, self.trigger_level, self.trigger_edge)
+                start = self._trigger_offset(channel)
                 values = values[start:]
                 if len(values) < 2:
                     continue
@@ -634,14 +818,15 @@ class ScopeCanvas(QWidget):
                 scale = float(max(1, last - first))
             spacing = plot.width() * step / scale
             indices = _wave_indices(values, first, last, (last - first) * spacing)
+            self._decimated |= isinstance(indices, list)
             points = [
                 QPointF(
-                    plot.left() + plot.width() * (index * step - t0) / scale,
+                    plot.left() + plot.width() * (index * step - t0 + (channel.view.time_offset_s if dt else 0)) / scale,
                     plot.bottom() - plot.height() * (values[index] - low) / span,
                 )
                 for index in indices
             ]
-            painter.setPen(QPen(QColor(channel.color), 1.6))
+            painter.setPen(channel.pen())
             painter.drawPolyline(QPolygonF(points))
 
             # 放大到点间距够大时把采样点画出来 —— 量跳变沿时要能看清每一个点
@@ -665,7 +850,8 @@ class ScopeCanvas(QWidget):
         width = max(1e-6, end - start)
 
         for channel in visible:
-            samples = [(ts, v) for ts, v in channel.samples if ts >= start]
+            shift = channel.view.time_offset_s
+            samples = [(ts + shift, v) for ts, v in channel.samples if ts + shift >= start]
             if len(samples) < 2:
                 continue
             points = [
@@ -675,15 +861,18 @@ class ScopeCanvas(QWidget):
                 )
                 for ts, value in samples
             ]
-            painter.setPen(QPen(QColor(channel.color), 1.6))
+            if channel.digital:
+                points = [points[0], *[p for old, new in zip(points, points[1:])
+                                     for p in (QPointF(new.x(), old.y()), new)]]
+            painter.setPen(channel.pen())
             painter.drawPolyline(QPolygonF(points))
 
     # -------------------------------------------------- 光标与图例
 
     def _sample_at(self, channel: ScopeChannel, ratio: float) -> float | None:
-        if self.rolling:
+        if self.rolling and channel.is_array:
             end = self._rolling_end(self.visible_channels())
-            target = (ratio - 1.0) * self.seg_per_div_total()
+            target = (ratio - 1.0) * self.seg_per_div_total() - channel.view.time_offset_s
             for ts, step, values in reversed(channel.frames):
                 position = (target - ((ts - end) - (len(values) - 1) * step)) / step
                 if -1e-6 <= position <= len(values) - 1 + 1e-6:
@@ -695,11 +884,11 @@ class ScopeCanvas(QWidget):
             values = channel.values
             offset = 0
             if self.trigger_mode in ("normal", "single") and len(values) > 1:
-                offset = self._trigger_index(values, self.trigger_level, self.trigger_edge)
+                offset = self._trigger_offset(channel)
             dt = (channel.sample_interval_us or 0) / 1e6
             first, last, window = self._array_view(max(1, len(values) - offset), dt)
             if window > 0 and dt > 0:
-                index = offset + int(round((first * dt + window * ratio) / dt))
+                index = offset + int(round((first * dt + window * ratio - channel.view.time_offset_s) / dt))
             elif offset or first:
                 index = offset + int(round(first + (last - first) * ratio))
             else:
@@ -709,11 +898,47 @@ class ScopeCanvas(QWidget):
         if not channel.samples:
             return None
         start, end = self._x_window()
-        target = start + (end - start) * ratio
+        target = start + (end - start) * ratio - channel.view.time_offset_s
         times = [ts for ts, _v in channel.samples]
-        position = bisect.bisect_left(times, target)
+        if channel.digital:
+            position = bisect.bisect_right(times, target) - 1
+        else:
+            position = bisect.bisect_left(times, target)
         position = min(max(position, 0), len(channel.samples) - 1)
         return channel.samples[position][1]
+
+    def _trigger_offset(self, channel: ScopeChannel) -> int:
+        source = self.channel(self.trigger_pid)
+        if source is None or not source.values:
+            source = channel
+        index = self._trigger_index(source.values, self.trigger_level, self.trigger_edge)
+        per_frame = self.sec_per_div * DIV_X * 1e6 / channel.sample_interval_us if channel.sample_interval_us else len(channel.values)
+        return max(0, min(len(channel.values) - 1, index - int(per_frame * self.trigger_position)))
+
+    def cursor_readings(self, channel: ScopeChannel) -> str:
+        a = self._sample_at(channel, self.cursor_a)
+        b = self._sample_at(channel, self.cursor_b)
+        if a is None or b is None:
+            return "光标处无采样"
+        return f"A {a:.{channel.decimals}f}  B {b:.{channel.decimals}f}  ΔV {b-a:+.{channel.decimals}f} {channel.unit}"
+
+    def overlapping_channels(self) -> list[tuple[str, str]]:
+        if self.view_mode == "lane":
+            return []
+        positions = {}
+        for channel in self.visible_channels():
+            if channel.pid not in self._geometry:
+                continue
+            area, low, high = self._geometry[channel.pid]
+            samples = [self._sample_at(channel, ratio / 10) for ratio in range(1, 10)]
+            positions[channel.pid] = [
+                area.bottom() - area.height() * (value - low) / (high - low) if value is not None else None
+                for value in samples
+            ]
+        channels = [channel for channel in self.visible_channels() if channel.pid in positions]
+        return [(left.name, right.name) for i, left in enumerate(channels) for right in channels[i + 1:]
+                if sum(a is not None and b is not None and abs(a - b) <= 4
+                       for a, b in zip(positions[left.pid], positions[right.pid])) >= 5]
 
     def _draw_cursors(self, painter: QPainter, plot: QRectF, visible: list[ScopeChannel]) -> None:
         for ratio, label, color in (
@@ -745,13 +970,6 @@ class ScopeCanvas(QWidget):
         else:
             delta_text = f"Δt = {delta_ratio * self.seg_per_div_total():.3f} s"
 
-        value_a = self._sample_at(channel, self.cursor_a)
-        value_b = self._sample_at(channel, self.cursor_b)
-        if value_a is not None and value_b is not None:
-            delta_text += f"   ΔV = {value_b - value_a:+.3f} {channel.unit}"
-        elif self.rolling:
-            delta_text += "   光标处无采样"
-
         font = QFont()
         font.setPointSize(9)
         painter.setFont(font)
@@ -774,9 +992,8 @@ class ScopeCanvas(QWidget):
         painter.setFont(font)
         y = plot.top() + 34
         for channel in visible:
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QBrush(QColor(channel.color)))
-            painter.drawRect(QRectF(plot.left() + 10, y - 6, 12, 3))
+            painter.setPen(channel.pen(1 if self.rolling else 1.6))
+            painter.drawLine(QPointF(plot.left() + 8, y - 4), QPointF(plot.left() + 34, y - 4))
 
             if self.rolling:
                 stats = rolling_data.get(channel.pid)
@@ -791,11 +1008,12 @@ class ScopeCanvas(QWidget):
                     if channel.last_value is not None
                     else "无数据"
                 )
-            painter.setPen(QPen(QColor(theme.TEXT)))
+            painter.setPen(QPen(QColor(channel.color)))
+            readings = f"　{self.cursor_readings(channel)}" if self.show_cursors else ""
             painter.drawText(
-                QRectF(plot.left() + 28, y - 12, plot.width() - 40, 18),
+                QRectF(plot.left() + 40, y - 12, plot.width() - 52, 18),
                 Qt.AlignLeft | Qt.AlignVCenter,
-                f"{channel.name}  {latest}",
+                f"{channel.view.alias or channel.name}  {latest}{readings}",
             )
             y += 16
 
@@ -811,6 +1029,8 @@ class ScopeCanvas(QWidget):
                 text = "按点序号显示（未配置采样间隔）"
         else:
             text = f"时基 {self.sec_per_div:g} 秒/格"
+        if self._decimated:
+            text += "　抽取显示（保留极值）"
         painter.drawText(
             QRectF(plot.left(), plot.top() + 4, plot.width() - 6, 16),
             Qt.AlignRight | Qt.AlignVCenter,

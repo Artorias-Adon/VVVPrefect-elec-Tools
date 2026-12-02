@@ -128,7 +128,49 @@ class AlarmEngineTest(unittest.TestCase):
 
     def test_boundary_is_inclusive(self):
         event = self.engine.evaluate(self.device, self.point, 60.0)
-        self.assertIsNotNone(event)
+        self.assertTrue(event.active)
+        self.assertFalse(self.engine.evaluate(self.device, self.point, 59.9).active)
+
+    def test_deadband_applies_only_after_each_limit_is_crossed(self):
+        for limit, threshold, side in (
+            ("hi", 100.0, 1), ("hi_hi", 100.0, 1),
+            ("lo", 100.0, -1), ("lo_lo", 100.0, -1),
+        ):
+            with self.subTest(limit=limit):
+                self.engine.clear()
+                self.point.alarm = AlarmDef(enabled=True, deadband=5.0, **{limit: threshold})
+                inside = threshold - side
+                self.assertIsNone(self.engine.evaluate(self.device, self.point, inside))
+                self.assertTrue(self.engine.evaluate(self.device, self.point, threshold).active)
+                self.assertIsNone(self.engine.evaluate(self.device, self.point, inside))
+                self.assertIsNone(self.engine.evaluate(self.device, self.point, threshold - 5 * side))
+                self.assertFalse(self.engine.evaluate(self.device, self.point, threshold - 6 * side).active)
+
+    def test_critical_alarm_downgrades_after_its_own_deadband(self):
+        self.point.alarm.deadband = 5.0
+        self.assertEqual(self.engine.evaluate(self.device, self.point, 80.0).level, "critical")
+        self.assertIsNone(self.engine.evaluate(self.device, self.point, 75.0))
+        self.assertEqual(self.engine.evaluate(self.device, self.point, 74.0).level, "warning")
+        self.assertIsNone(self.engine.evaluate(self.device, self.point, 55.0))
+        self.assertFalse(self.engine.evaluate(self.device, self.point, 54.0).active)
+
+    def test_crossing_opposite_limit_takes_precedence_over_deadband(self):
+        self.point.alarm.deadband = 100.0
+        self.assertEqual(self.engine.evaluate(self.device, self.point, 80.0).level, "critical")
+        event = self.engine.evaluate(self.device, self.point, 5.0)
+        self.assertEqual(event.level, "warning")
+        self.assertIn("低限", event.message)
+
+    def test_limit_state_updates_even_when_severity_is_unchanged(self):
+        self.point.alarm.level = "critical"
+        self.point.alarm.deadband = 5.0
+        self.assertEqual(self.engine.evaluate(self.device, self.point, 60.0).level, "critical")
+        self.assertIsNone(self.engine.evaluate(self.device, self.point, 80.0))
+        self.assertIsNone(self.engine.evaluate(self.device, self.point, 75.0))
+        # 修改低一级阈值后，已触发的高高限仍应按原限位判断恢复。
+        self.point.alarm.hi = None
+        self.assertIsNone(self.engine.evaluate(self.device, self.point, 75.0))
+        self.assertFalse(self.engine.evaluate(self.device, self.point, 74.0).active)
 
 
 if __name__ == "__main__":

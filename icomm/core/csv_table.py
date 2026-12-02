@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 import time
 from dataclasses import asdict, dataclass, field
@@ -26,6 +27,7 @@ from .models import (
     REGISTER_TYPES,
     WORD_ORDERS,
     AlarmDef,
+    AlarmRule,
     ChannelDef,
     DeviceDef,
     PointDef,
@@ -33,7 +35,19 @@ from .models import (
     default_channel_options,
     normalize_base,
     point_id,
+    SCOPE_LINE_STYLES,
+    normalize_scope_style,
+    normalize_scope_width,
 )
+
+_CURVE_COLUMNS = {"曲线颜色": "scope_color", "曲线线宽": "scope_line_width", "曲线线型": "scope_line_style"}
+_ALARM_FIELDS = {
+    "报警启用": "enabled", "报警死区": "deadband", "报警文本": "message",
+    "报警延时(s)": "on_delay_s", "报警复位延时(s)": "off_delay_s",
+    "报警极限级别": "extreme_level", "报警锁定": "latching", "报警需确认": "ack_required",
+}
+_ALARM_COLUMNS = [*_ALARM_FIELDS, "报警类型", "位号", "有效值", "故障码", "非零报警", "附加报警规则(JSON)",
+                  "通信报警启用", "通信报警失败次数", "通信报警超时(s)", "通信报警级别"]
 
 #: 固定列顺序（导出/导入共用，改这里要同步改 README）
 CSV_COLUMNS = [
@@ -76,6 +90,8 @@ CSV_COLUMNS = [
     "低限",
     "低低限",
     "备注",
+    *_CURVE_COLUMNS,
+    *_ALARM_COLUMNS,
 ]
 
 #: 中文表头 -> 内部字段名
@@ -119,7 +135,9 @@ _COLUMN_MAP = {
     "低限": "lo",
     "低低限": "lo_lo",
     "备注": "description",
+    **_CURVE_COLUMNS,
 }
+_KNOWN_COLUMNS = {*_COLUMN_MAP, *_ALARM_COLUMNS, "示波器颜色"}
 
 _TRUE_WORDS = {"是", "1", "true", "yes", "y", "on", "真"}
 _FALSE_WORDS = {"否", "0", "false", "no", "n", "off", "假"}
@@ -307,14 +325,26 @@ def export_rows(project: Project) -> list[dict[str, Any]]:
                         "录波": point.record,
                         "采样间隔us": point.sample_interval_us,
                         "示波器": point.scope,
+                        "曲线颜色": point.scope_color,
+                        "曲线线宽": point.scope_line_width or "",
+                        "曲线线型": SCOPE_LINE_STYLES.get(point.scope_line_style, "实线"),
                         "位定义": point.bits,
                         "命令": point.commands,
 "状态码": point.codes,
-                        "报警级别": alarm.level if alarm.enabled else "",
+                        "报警级别": alarm.level if alarm.enabled or alarm.level != "warning" else "",
                         "高高限": alarm.hi_hi,
                         "高限": alarm.hi,
                         "低限": alarm.lo,
                         "低低限": alarm.lo_lo,
+                        **{name: getattr(alarm, key) for name, key in _ALARM_FIELDS.items()},
+                        "报警类型": "analog" if alarm.enabled else "",
+                        "附加报警规则(JSON)": json.dumps(
+                            [rule.to_dict() for rule in point.alarm_rules], ensure_ascii=False,
+                        ) if point.alarm_rules else "",
+                        "通信报警启用": device.comm_alarm_enabled,
+                        "通信报警失败次数": device.comm_alarm_failures,
+                        "通信报警超时(s)": device.offline_timeout_s,
+                        "通信报警级别": device.comm_alarm_level,
                         "备注": point.description,
                     }
                 )
@@ -323,12 +353,12 @@ def export_rows(project: Project) -> list[dict[str, Any]]:
     return [{key: _cell(value) for key, value in row.items()} for row in rows]
 
 
-def export_text(project: Project) -> str:
+def export_text(project: Project, columns: list[str] | None = None) -> str:
     """把参数表导出成 CSV 文本（不含 BOM），用于与磁盘上的表比对。"""
     import io
 
     buffer = io.StringIO()
-    writer = csv.DictWriter(buffer, fieldnames=CSV_COLUMNS, extrasaction="ignore", lineterminator="\n")
+    writer = csv.DictWriter(buffer, fieldnames=columns or CSV_COLUMNS, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
     writer.writerows(export_rows(project))
     return buffer.getvalue()
@@ -372,7 +402,14 @@ def csv_differs_from_disk(project: Project, path: str) -> bool:
     except (OSError, UnicodeDecodeError):
         # .xlsx 之类读出来不是文本：按"有差异"处理，避免静默覆盖用户改过的表
         return True
-    return on_disk.replace("\r\n", "\n").rstrip("\n") != export_text(project).rstrip("\n")
+    on_disk = on_disk.replace("\r\n", "\n").rstrip("\n")
+    # 向后兼容曾经导出的表头，并保留用户改过的未知列。
+    actual_columns = on_disk.partition("\n")[0].split(",")
+    columns = [column for column in CSV_COLUMNS if column in actual_columns]
+    if any(column not in {*_CURVE_COLUMNS, *_ALARM_COLUMNS} and column not in columns
+           for column in CSV_COLUMNS):
+        return True
+    return on_disk != export_text(project, columns).rstrip("\n")
 
 
 def export_history_table(
@@ -442,7 +479,7 @@ def read_rows(path: str) -> tuple[list[dict[str, Any]], list[ImportIssue]]:
                 raise ValueError(
                     "参数表缺少必需列：" + "、".join(missing) + f"（当前表头：{'、'.join(headers)}）"
                 )
-            unknown = [h for h in headers if h and h not in _COLUMN_MAP]
+            unknown = [h for h in headers if h and h not in _KNOWN_COLUMNS]
             if unknown:
                 issues.append(
                     ImportIssue(0, "warning", "忽略无法识别的列：" + "、".join(unknown))
@@ -461,7 +498,7 @@ def read_rows(path: str) -> tuple[list[dict[str, Any]], list[ImportIssue]]:
         raise ValueError(
             "参数表缺少必需列：" + "、".join(missing) + f"（当前表头：{'、'.join(headers)}）"
         )
-    unknown = [h for h in headers if h and h not in _COLUMN_MAP]
+    unknown = [h for h in headers if h and h not in _KNOWN_COLUMNS]
     if unknown:
         issues.append(
             ImportIssue(0, "warning", "忽略无法识别的列：" + "、".join(unknown))
@@ -587,6 +624,15 @@ def import_rows(
         device.unit_id = max(0, min(255, unit))
         if _to_bool(raw.get("启用"), True) is False:
             device.enabled = False
+        if "通信报警启用" in raw:
+            device.comm_alarm_enabled = _to_bool(raw["通信报警启用"], True)
+        if "通信报警失败次数" in raw:
+            device.comm_alarm_failures = max(1, _to_int(raw["通信报警失败次数"], 3))
+        if "通信报警超时(s)" in raw:
+            device.offline_timeout_s = max(0.0, _to_float(raw["通信报警超时(s)"], 0.0))
+        comm_level = raw.get("通信报警级别")
+        if comm_level in ("info", "warning", "critical"):
+            device.comm_alarm_level = comm_level
 
         # ---- 点位
         point, created = _build_point(raw, index, report)
@@ -606,6 +652,15 @@ def import_rows(
             device.points.append(point)
             report.points_added += 1
         else:
+            # 合并旧表时保留工程的曲线样式；新表里显式留空可以还原默认。
+            for column, field_name in _CURVE_COLUMNS.items():
+                if column not in raw and not (field_name == "scope_color" and "示波器颜色" in raw):
+                    setattr(point, field_name, getattr(existing, field_name))
+            for column, field_name in _ALARM_FIELDS.items():
+                if column not in raw and field_name != "enabled":
+                    setattr(point.alarm, field_name, getattr(existing.alarm, field_name))
+            if "附加报警规则(JSON)" not in raw:
+                point.alarm_rules = existing.alarm_rules
             _copy_into(existing, point)
             report.points_updated += 1
 
@@ -694,6 +749,9 @@ def _build_point(raw: dict[str, Any], row_no: int, report: ImportReport) -> tupl
         record=_to_bool(raw.get("录波"), False),
         sample_interval_us=max(0, _to_int(raw.get("采样间隔us"), 0)),
         scope=_to_bool(raw.get("示波器"), kind == "array"),
+        scope_color=str(raw.get("曲线颜色", raw.get("示波器颜色")) or "").strip(),
+        scope_line_width=normalize_scope_width(raw.get("曲线线宽")),
+        scope_line_style=normalize_scope_style(raw.get("曲线线型")),
         bits=(raw.get("位定义") or "").strip(),
         commands=(raw.get("命令") or "").strip(),
 codes=(raw.get("状态码") or "").strip(),
@@ -711,10 +769,50 @@ codes=(raw.get("状态码") or "").strip(),
         "lo": _to_opt_float(raw.get("低限")),
         "lo_lo": _to_opt_float(raw.get("低低限")),
     }
-    if any(v is not None for v in thresholds.values()) or level:
+    if any(v is not None for v in thresholds.values()) or level or any(k in raw for k in _ALARM_FIELDS):
         point.alarm = AlarmDef(
-            enabled=True, level=level or "warning", deadband=0.0, **thresholds
+            enabled=_to_bool(raw.get("报警启用"), bool(level or any(
+                value is not None for value in thresholds.values()
+            ))),
+            level=level or "warning", deadband=_to_float(raw.get("报警死区"), 0.0),
+            message=str(raw.get("报警文本") or ""),
+            on_delay_s=_to_float(raw.get("报警延时(s)"), 0.0),
+            off_delay_s=_to_float(raw.get("报警复位延时(s)"), 0.0),
+            extreme_level=str(raw.get("报警极限级别") or "critical"),
+            latching=_to_bool(raw.get("报警锁定"), False),
+            ack_required=_to_bool(raw.get("报警需确认"), True),
+            **thresholds,
         )
+    try:
+        point.alarm.validate(point)
+        if raw.get("附加报警规则(JSON)"):
+            rules = json.loads(str(raw["附加报警规则(JSON)"]))
+            if not isinstance(rules, list) or any(not isinstance(rule, dict) for rule in rules):
+                raise ValueError("附加报警规则需要 JSON 数组")
+            point.alarm_rules = [AlarmRule.from_dict(rule) for rule in rules]
+            for rule in point.alarm_rules:
+                rule.validate(point)
+            if len({rule.id for rule in point.alarm_rules}) != len(point.alarm_rules):
+                raise ValueError("附加报警规则编号不能重复")
+        if "报警类型" in raw:
+            kind = str(raw["报警类型"] or "").strip().lower()
+            if kind in ("bool", "bit", "code"):
+                codes, ranges = AlarmRule.parse_codes(str(raw.get("故障码") or ""))
+                fields = point.alarm.to_dict()
+                fields["enabled"] = _to_bool(raw.get("报警启用"), True)
+                rule = AlarmRule(
+                    **fields, type=kind, bit=_to_int(raw.get("位号"), -1),
+                    active_value=_to_int(raw.get("有效值"), 1),
+                    codes=codes, code_ranges=ranges, match_nonzero=_to_bool(raw.get("非零报警"), False),
+                )
+                rule.validate(point)
+                point.alarm_rules.append(rule)
+                point.alarm = AlarmDef()
+            elif kind not in ("", "analog", "comm"):
+                raise ValueError(f"未知报警类型「{kind}」")
+    except (TypeError, ValueError) as exc:
+        report.issues.append(ImportIssue(row_no, "error", str(exc)))
+        return None, False
 
     if point.is_array and point.data_type == "bool":
         report.issues.append(ImportIssue(row_no, "error", "bool 类型不支持数组点位"))
@@ -726,7 +824,8 @@ codes=(raw.get("状态码") or "").strip(),
 def _copy_into(target: PointDef, source: PointDef) -> None:
     """把导入的点位内容覆盖到已有点位上（保留对象引用，界面无需重建）。"""
     for key, value in asdict(source).items():
-        if key == "alarm":
+        if key in ("alarm", "alarm_rules"):
             continue
         setattr(target, key, value)
     target.alarm = source.alarm
+    target.alarm_rules = source.alarm_rules

@@ -14,6 +14,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QGroupBox,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -58,6 +59,9 @@ class DeviceDetailPage(QWidget):
     contextRequested = Signal(str, object)
     #: 请求调出这台设备的控制台小窗口
     controlRequested = Signal(str)
+    alarmRequested = Signal(str)
+    scopeRequested = Signal(str)
+    workbenchPointsRequested = Signal()
 
     def __init__(self, project: Project, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -77,9 +81,9 @@ class DeviceDetailPage(QWidget):
         # ------------------------------------------ 标题栏
         bar = QHBoxLayout()
         bar.setSpacing(10)
-        back = QPushButton("← 返回示意图")
-        back.clicked.connect(self.backRequested.emit)
-        bar.addWidget(back)
+        self.back_button = QPushButton("← 返回示意图")
+        self.back_button.clicked.connect(self.backRequested.emit)
+        bar.addWidget(self.back_button)
 
         self.title = QLabel("设备详情")
         self.title.setStyleSheet(f"color: {theme.TEXT}; font-size: 16px; font-weight: 600;")
@@ -126,6 +130,27 @@ class DeviceDetailPage(QWidget):
 
         root.addLayout(info_row)
 
+        self.workbench = QGroupBox("关键实时值")
+        bench_layout = QVBoxLayout(self.workbench)
+        tools = QHBoxLayout()
+        alarm = QPushButton("报警记录")
+        alarm.clicked.connect(lambda: self.alarmRequested.emit(self.device_name))
+        customize = QPushButton("配置关键点位…")
+        customize.clicked.connect(lambda: self.workbenchPointsRequested.emit())
+        tools.addWidget(alarm)
+        tools.addWidget(customize)
+        tools.addStretch()
+        bench_layout.addLayout(tools)
+        self.key_values = QGridLayout()
+        self.key_labels = {}
+        bench_layout.addLayout(self.key_values)
+        self.recent_alarms = QLabel()
+        self.recent_alarms.setTextFormat(Qt.PlainText)
+        self.recent_alarms.setWordWrap(True)
+        bench_layout.addWidget(self.recent_alarms)
+        self.workbench.hide()
+        root.addWidget(self.workbench)
+
         # ------------------------------------------ 点位表
         points_box = QGroupBox("点位实时值")
         points_layout = QVBoxLayout(points_box)
@@ -163,9 +188,42 @@ class DeviceDetailPage(QWidget):
     # -------------------------------------------------- 切换设备
 
     def set_project(self, project: Project) -> None:
+        if project is not self.project:
+            self._statuses.clear()
         self.project = project
         if self.device_name:
             self.show_device(self.device_name)
+
+    def show_workbench(self, device: DeviceDef, points: list[str], tags, alarms) -> None:
+        self.show_device(device.name)
+        self.workbench.show()
+        while self.key_values.count():
+            item = self.key_values.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        self.key_labels.clear()
+        points = [pid for pid in points if self.project.find_point(pid)]
+        if not points:
+            points = [point_id(device.name, point.name) for point in device.points if not point.is_array][:8]
+        for i, pid in enumerate(points[:12]):
+            _, point = self.project.find_point(pid)
+            cell = QGroupBox(point.title)
+            row = QHBoxLayout(cell)
+            value = QLabel("—")
+            self.key_labels[pid] = value, point
+            row.addWidget(value, 1)
+            scope = QPushButton("看曲线")
+            scope.clicked.connect(lambda _checked=False, key=pid: self.scopeRequested.emit(key))
+            row.addWidget(scope)
+            self.key_values.addWidget(cell, i // 3, i % 3)
+        self.update_workbench_alarms(alarms)
+        self.on_tags(tags)
+
+    def update_workbench_alarms(self, rows) -> None:
+        if not self.workbench.isHidden():
+            ordered = sorted(rows, key=lambda row: (bool(row["acked"]), -row.get("ts", 0)))[:3]
+            text = "  ｜  ".join(row["message"] for row in ordered) if ordered else "暂无报警"
+            self.recent_alarms.setText(f"最近报警　{text}")
 
     def bind_engine_running(self, getter) -> None:
         """注入"采集在不在跑"的查询函数（主窗口接的是当前引擎）。"""
@@ -182,6 +240,7 @@ class DeviceDetailPage(QWidget):
         self._update_status(self._statuses.get(self.device_name))
 
     def show_device(self, name: str) -> None:
+        self.workbench.hide()
         self.device_name = name
         device = self.project.device(name)
         if device is None:
@@ -248,6 +307,11 @@ class DeviceDetailPage(QWidget):
     # -------------------------------------------------- 实时刷新
 
     def on_tags(self, values: dict) -> None:
+        for pid, (display, point) in self.key_labels.items():
+            sample = values.get(pid)
+            if sample is not None:
+                value = format_value(sample.value, point.decimals) if sample.good else "—"
+                display.setText(f"{value} {point.unit}".strip())
         if not values:
             return
         device = self.project.device(self.device_name)
@@ -358,6 +422,7 @@ class DeviceDetailPage(QWidget):
             f"<tr><td>请求 / 成功 / 失败</td><td><b>{requests}</b> / "
             f"{status.ok_count} / {status.error_count}</td></tr>"
             f"<tr><td>无响应（丢包）</td><td><b>{timeouts}</b> 次</td></tr>"
+            f"<tr><td>通信恢复</td><td>{getattr(status, 'recovery_count', 0)} 次</td></tr>"
             f"<tr><td>丢包率（累计）</td>"
             f"<td><b style='color:{loss_colour}'>{loss_text}</b></td></tr>"
             f"<tr><td>丢包率（最近 {RECENT_WINDOW} 次）</td>"

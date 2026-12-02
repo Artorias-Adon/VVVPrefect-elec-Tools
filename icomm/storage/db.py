@@ -26,6 +26,25 @@ COMMIT_INTERVAL_S = 1.0
 
 _SENTINEL = object()
 
+_ALARM_COLUMNS = {
+    "event_id": "TEXT NOT NULL DEFAULT ''",
+    "rule_id": "TEXT NOT NULL DEFAULT ''",
+    "type": "TEXT NOT NULL DEFAULT 'analog'",
+    "channel": "TEXT NOT NULL DEFAULT ''",
+    "unit_id": "INTEGER",
+    "raw_value": "TEXT",
+    "threshold": "TEXT",
+    "clear_ts": "REAL",
+    "clear_value": "TEXT",
+    "ready": "INTEGER NOT NULL DEFAULT 0",
+    "acked_at": "REAL",
+    "acked_by": "TEXT",
+    "note": "TEXT",
+    "source": "TEXT NOT NULL DEFAULT 'runtime'",
+    "first_failure_ts": "REAL",
+    "alarm_limit": "TEXT NOT NULL DEFAULT ''",
+}
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS history (
     ts    REAL NOT NULL,
@@ -47,6 +66,10 @@ CREATE TABLE IF NOT EXISTS alarms (
     acked   INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_alarms_ts ON alarms (ts);
+CREATE TABLE IF NOT EXISTS alarm_shelves (
+    target TEXT NOT NULL, rule_id TEXT NOT NULL DEFAULT '', until_ts REAL, reason TEXT NOT NULL,
+    PRIMARY KEY (target, rule_id)
+);
 
 CREATE TABLE IF NOT EXISTS comm_log (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -95,13 +118,44 @@ class Storage:
         try:
             conn.executescript("PRAGMA journal_mode=WAL;")
             conn.executescript(SCHEMA)
-            conn.commit()
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(alarms)")}
+                for name, definition in _ALARM_COLUMNS.items():
+                    if name not in columns:
+                        conn.execute(f"ALTER TABLE alarms ADD COLUMN {name} {definition}")
+                if "event_id" not in columns:
+                    self._migrate_alarm_history(conn)
+                conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_alarms_event ON alarms (event_id) WHERE event_id <> ''")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_alarms_device_time ON alarms (device, ts)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_alarms_level_time ON alarms (level, ts)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_alarms_active_time ON alarms (active, ts)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_alarms_rule ON alarms (pid, rule_id, source, active)")
         finally:
             conn.close()
 
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="vvphmi-storage", daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def _migrate_alarm_history(conn: sqlite3.Connection) -> None:
+        """旧版把触发和恢复分成两行，保留历史并关联每次恢复。"""
+        pending = {}
+        rows = conn.execute("SELECT id,ts,pid,message,value,active FROM alarms ORDER BY ts,id")
+        for row_id, stamp, pid, message, value, active in rows:
+            previous = pending.pop(pid, None)
+            if previous is not None:
+                conn.execute("UPDATE alarms SET active=0,clear_ts=?,clear_value=? WHERE id=?",
+                             (stamp, value, previous))
+            if not active:
+                continue
+            limit = next((name for phrase, name in (
+                ("高高限报警", "hi_hi"), ("低低限报警", "lo_lo"), ("高限报警", "hi"), ("低限报警", "lo"),
+            ) if phrase in (message or "")), "")
+            conn.execute("UPDATE alarms SET event_id=?,alarm_limit=? WHERE id=?",
+                         (f"legacy-{row_id}", limit, row_id))
+            pending[pid] = row_id
 
     def stop(self, timeout: float = 5.0) -> None:
         if self._thread is None:
@@ -164,6 +218,82 @@ class Storage:
                 1 if acked else 0,
             ),
         )
+
+    def record_alarm(self, event) -> None:
+        self._submit("alarm_event", (event,))
+
+    @staticmethod
+    def _write_alarm_event(conn: sqlite3.Connection, event) -> None:
+        value = None if event.value is None else str(event.value)
+        if event.transition != "raised":
+            if event.transition == "resumed":
+                conn.execute("UPDATE alarms SET ready=0, clear_value=NULL, clear_ts=NULL WHERE event_id=?",
+                             (event.event_id,))
+            else:
+                ready = event.transition == "ready"
+                conn.execute("UPDATE alarms SET active=?, ready=?, clear_ts=COALESCE(clear_ts,?), clear_value=? WHERE event_id=?",
+                             (int(ready), int(ready), event.timestamp, value, event.event_id))
+            return
+        if conn.execute("SELECT 1 FROM alarms WHERE event_id=? AND event_id<>''",
+                        (event.event_id,)).fetchone():
+            return
+        conn.execute(
+            "UPDATE alarms SET active=0, ready=0, clear_ts=?, clear_value=?"
+            " WHERE pid=? AND rule_id=? AND source=? AND active=1 AND event_id<>''",
+            (event.timestamp, value, event.pid, event.rule_id, event.source),
+        )
+        conn.execute(
+            "INSERT INTO alarms (ts,pid,device,tag,level,message,value,active,acked,rule_id,type,"
+            "channel,unit_id,raw_value,threshold,event_id,source,first_failure_ts,alarm_limit)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event.timestamp, event.pid, event.device, event.tag, event.level, event.message, value,
+             int(event.active), int(event.acked), event.rule_id, event.type, event.channel,
+             event.unit_id, None if event.raw_value is None else str(event.raw_value),
+             None if event.threshold is None else str(event.threshold), event.event_id, event.source,
+             event.first_failure_ts, event.limit),
+        )
+
+    def acknowledge_alarms(self, ids: Iterable[int], operator: str, note: str) -> list[str]:
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return []
+        results = []
+        with closing(self._connect()) as conn, conn:
+            for row_id in ids:
+                row = conn.execute(
+                    "UPDATE alarms SET acked=1, acked_at=?, acked_by=?, note=?"
+                    " WHERE id=? AND acked=0 RETURNING event_id",
+                    (time.time(), operator, note, row_id),
+                ).fetchone()
+                if row:
+                    results.append(row["event_id"])
+        return results
+
+    def alarm_by_event_id(self, event_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM alarms WHERE event_id=? AND event_id<>''", (event_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def alarm_shelves(self) -> list[dict]:
+        with closing(self._connect()) as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM alarm_shelves WHERE until_ts IS NULL OR until_ts>?", (time.time(),)
+            )]
+
+    def shelve_alarm(self, target: str, rule_id: str, until_ts: float | None, reason: str) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "INSERT INTO alarm_shelves (target,rule_id,until_ts,reason) VALUES (?,?,?,?)"
+                " ON CONFLICT (target,rule_id) DO UPDATE SET until_ts=excluded.until_ts, reason=excluded.reason",
+                (target, rule_id, until_ts, reason),
+            )
+
+    def unshelve_alarm(self, target: str, rule_id: str) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM alarm_shelves WHERE target=? AND rule_id=?", (target, rule_id))
+
+    def purge_test_alarms(self) -> None:
+        self._submit("purge_test_alarms", ())
 
     def log(self, device: str, level: str, message: str, ts: float | None = None) -> None:
         self._submit("log", (ts or time.time(), device, level, message))
@@ -230,6 +360,17 @@ class Storage:
                             " VALUES (?,?,?,?,?,?,?,?,?)",
                             payload,
                         )
+                    elif kind == "alarm_event":
+                        conn.execute("SAVEPOINT alarm_event")
+                        try:
+                            self._write_alarm_event(conn, *payload)
+                        except sqlite3.Error:
+                            conn.execute("ROLLBACK TO alarm_event")
+                            raise
+                        finally:
+                            conn.execute("RELEASE alarm_event")
+                    elif kind == "purge_test_alarms":
+                        conn.execute("DELETE FROM alarms WHERE source='test'")
                     elif kind == "log":
                         conn.execute(
                             "INSERT INTO comm_log (ts, device, level, message) VALUES (?,?,?,?)", payload
@@ -244,7 +385,8 @@ class Storage:
                     self._dropped += 1
                     self._last_error = f"{kind}: {type(exc).__name__}: {exc}"
 
-                if pending >= COMMIT_BATCH or (time.monotonic() - last_commit) >= COMMIT_INTERVAL_S:
+                if (kind in ("alarm_event", "purge_test_alarms") or pending >= COMMIT_BATCH
+                        or time.monotonic() - last_commit >= COMMIT_INTERVAL_S):
                     commit()
             commit()
         finally:
@@ -283,13 +425,41 @@ class Storage:
                 result.setdefault(row["pid"], []).append((row["ts"], row["value"]))
         return result
 
-    def query_alarms(self, limit: int = 500, only_active: bool = False) -> list[dict[str, Any]]:
+    def query_alarms(self, limit: int = 500, only_active: bool = False, *,
+                     offset: int = 0, devices=(), levels=(), types=(), start_ts=None, end_ts=None,
+                     acknowledged=None, active=None, search="", source=None,
+                     lifecycle_only=False, states=()) -> list[dict[str, Any]]:
         sql = "SELECT * FROM alarms"
+        filters = []
         params: list[Any] = []
-        if only_active:
-            sql += " WHERE active = 1"
-        sql += " ORDER BY ts DESC LIMIT ?"
-        params.append(limit)
+        for field, values in (("device", devices), ("level", levels), ("type", types)):
+            if values:
+                filters.append(f"{field} IN ({','.join('?' for _ in values)})")
+                params.extend(values)
+        for field, op, value in (
+            ("active", "=", 1 if only_active else active),
+            ("acked", "=", acknowledged), ("ts", ">=", start_ts), ("ts", "<=", end_ts),
+            ("source", "=", source),
+        ):
+            if value is not None:
+                filters.append(f"{field} {op} ?")
+                params.append(value)
+        if lifecycle_only:
+            filters.append("event_id <> ''")
+        state_conditions = {
+            "unacked": "acked=0", "acked": "acked=1", "active": "active=1",
+            "cleared": "active=0", "ready": "ready=1",
+        }
+        selected = [state_conditions[state] for state in states if state in state_conditions]
+        if selected:
+            filters.append("(" + " OR ".join(selected) + ")")
+        if search:
+            filters.append("(instr(device,?) OR instr(tag,?) OR instr(message,?))")
+            params.extend([search] * 3)
+        if filters:
+            sql += " WHERE " + " AND ".join(filters)
+        sql += " ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?"
+        params.extend((limit, offset))
         with closing(self._connect()) as conn:
             return [dict(r) for r in conn.execute(sql, params)]
 

@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
+from math import isfinite
 from typing import Any
+from uuid import uuid4
 
 from . import serial_ports
 
@@ -31,6 +33,25 @@ DATA_TYPES = (
 WORD_ORDERS = ("big", "little")
 DISPLAY_TYPES = ("none", "card", "gauge", "lamp", "wave")
 ALARM_LEVELS = ("info", "warning", "critical")
+ALARM_TYPES = {"analog": "模拟量", "bool": "开关量", "bit": "状态字位",
+               "code": "故障码", "comm": "通信中断"}
+SCOPE_LINE_STYLES = {"solid": "实线", "dash": "虚线", "dot": "点线", "dashdot": "点划线"}
+SCOPE_MAX_LINE_WIDTH = 6.0
+
+
+def normalize_scope_width(value: Any) -> float:
+    try:
+        width = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return width if 0 < width <= SCOPE_MAX_LINE_WIDTH else 0.0
+
+
+def normalize_scope_style(value: Any) -> str:
+    for key, label in SCOPE_LINE_STYLES.items():
+        if value in (key, label):
+            return key
+    return "solid"
 
 #: 允许的显示进制：值 -> 中文名（顺序就是界面上的顺序）
 DISPLAY_BASES = {10: "十进制", 16: "十六进制", 2: "二进制", 8: "八进制"}
@@ -241,6 +262,21 @@ class AlarmDef:
     lo_lo: float | None = None
     deadband: float = 0.0
     message: str = ""
+    on_delay_s: float = 0.0
+    off_delay_s: float = 0.0
+    extreme_level: str = "critical"
+    latching: bool = False
+    ack_required: bool = True
+
+    def validate(self, point: PointDef) -> None:
+        limits = [value for value in (self.lo_lo, self.lo, self.hi, self.hi_hi) if value is not None]
+        if any(not isfinite(value) for value in limits) or any(
+            lower >= upper for lower, upper in zip(limits, limits[1:])
+        ):
+            raise ValueError("报警限值必须满足 低低限 < 低限 < 高限 < 高高限")
+        if any(not isfinite(value) or value < 0
+               for value in (self.deadband, self.on_delay_s, self.off_delay_s)):
+            raise ValueError("报警死区和延时须为有限非负数")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -248,6 +284,51 @@ class AlarmDef:
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "AlarmDef":
         return _build(cls, data)
+
+
+@dataclass
+class AlarmRule(AlarmDef):
+    id: str = field(default_factory=lambda: uuid4().hex)
+    type: str = "analog"
+    bit: int | None = None
+    active_value: int = 1
+    codes: list[int] = field(default_factory=list)
+    code_ranges: list[list[int]] = field(default_factory=list)
+    match_nonzero: bool = False
+
+    @staticmethod
+    def parse_codes(text: str) -> tuple[list[int], list[list[int]]]:
+        def number(token: str) -> int:
+            token = token.strip()
+            return int(token, 0) if token.lower().lstrip("+-").startswith(("0x", "0b", "0o")) else int(token)
+
+        codes, ranges = [], []
+        for token in text.replace("，", ",").split(","):
+            if ".." in token:
+                ranges.append([number(bound) for bound in token.split("..")])
+            elif token.strip():
+                codes.append(number(token))
+        return codes, ranges
+
+    def validate(self, point: PointDef) -> None:
+        super().validate(point)
+        if self.type not in ("analog", "bool", "bit", "code") or point.is_array:
+            raise ValueError("请选择适用于标量点位的报警类型")
+        if self.type == "bool" and point.data_type != "bool":
+            raise ValueError("开关量规则需要 bool 点位")
+        if self.type in ("bool", "bit") and self.active_value not in (0, 1):
+            raise ValueError("有效值只能是 0 或 1")
+        if self.type == "bit":
+            widths = {"uint16": 16, "uint32": 32}
+            if self.bit is None or not 0 <= self.bit < widths.get(point.data_type, 0):
+                raise ValueError("状态字须为 uint16 或 uint32，位号从 bit0 起且不能超出字宽")
+        if self.type == "code":
+            if not point.data_type.startswith(("uint", "int")):
+                raise ValueError("故障码规则需要整数点位")
+            if any(len(bounds) != 2 or bounds[0] > bounds[1] for bounds in self.code_ranges):
+                raise ValueError("故障码范围的下限不能大于上限")
+            if self.enabled and not (self.codes or self.code_ranges or self.match_nonzero):
+                raise ValueError("请填写故障码、范围，或选择非零")
 
 
 @dataclass
@@ -285,6 +366,7 @@ class PointDef:
     group: str = "默认"
     description: str = ""
     alarm: AlarmDef = field(default_factory=AlarmDef)
+    alarm_rules: list[AlarmRule] = field(default_factory=list)
     # ---- 数组/块点位与示波器 ----
     kind: str = "scalar"
     count: int = 1
@@ -310,6 +392,9 @@ class PointDef:
     write_max: float | None = None
     #: 夹紧后是否提示（默认提示；批量脚本可以关掉免得刷屏）
     write_limit_warn: bool = True
+    #: 0 表示沿用各视图的默认笔宽。
+    scope_line_width: float = 0.0
+    scope_line_style: str = "solid"
 
     def clamp_write(self, value: Any) -> tuple[Any, str]:
         """按写值上下限夹紧，返回 ``(夹紧后的值, 说明)``。
@@ -416,13 +501,18 @@ class PointDef:
     def from_dict(cls, data: dict[str, Any]) -> "PointDef":
         data = dict(data)
         alarm = data.pop("alarm", None)
+        rules = data.pop("alarm_rules", []) or []
         point = _build(cls, data)
         point.alarm = AlarmDef.from_dict(alarm)
+        point.alarm_rules = [AlarmRule.from_dict(rule) for rule in rules if isinstance(rule, dict)]
         if point.kind not in POINT_KINDS:
             point.kind = "scalar"
         if point.is_array:
             point.count = max(1, int(point.count or 1))
         point.display_base = normalize_base(point.display_base)
+        point.scope_color = point.scope_color.strip() if isinstance(point.scope_color, str) else ""
+        point.scope_line_width = normalize_scope_width(point.scope_line_width)
+        point.scope_line_style = normalize_scope_style(point.scope_line_style)
         return point
 
 
@@ -440,6 +530,10 @@ class DeviceDef:
     enabled: bool = True
     description: str = ""
     points: list[PointDef] = field(default_factory=list)
+    comm_alarm_enabled: bool = True
+    comm_alarm_failures: int = 3
+    offline_timeout_s: float = 0.0
+    comm_alarm_level: str = "critical"
 
     def point(self, name: str) -> PointDef | None:
         for p in self.points:
@@ -765,6 +859,65 @@ class PeriodicWriteDef:
 
 
 @dataclass
+class ScopeChannelView:
+    visible: bool | None = None
+    y_scale: float = 1.0
+    y_offset: float = 0.0
+    locked: bool = False
+    alias: str = ""
+    time_offset_s: float = 0.0
+
+    @classmethod
+    def from_dict(cls, row):
+        view = _build(cls, row)
+        for key, low, high, fallback in (
+            ("y_scale", 0.01, 100.0, 1.0), ("y_offset", -1.0, 1.0, 0.0),
+            ("time_offset_s", -3600.0, 3600.0, 0.0),
+        ):
+            try:
+                value = float(getattr(view, key))
+                setattr(view, key, max(low, min(high, value)) if isfinite(value) else fallback)
+            except (TypeError, ValueError):
+                setattr(view, key, fallback)
+        return view
+
+
+@dataclass
+class ScopeView:
+    mode: str = "shared"
+    timebase: float | str | None = None
+    y_min: float | None = None
+    y_max: float | None = None
+    order: list[str] = field(default_factory=list)
+    channels: dict[str, ScopeChannelView] = field(default_factory=dict)
+    palette: dict[str, int] = field(default_factory=dict)
+    digital: dict[str, list[int]] = field(default_factory=dict)
+    trigger_position: float = 0.0
+
+    @classmethod
+    def from_dict(cls, row):
+        row = dict(row) if isinstance(row, dict) else {}
+        channels = row.pop("channels", {}) or {}
+        view = _build(cls, row)
+        view.channels = {pid: ScopeChannelView.from_dict(data) for pid, data in
+                         (channels.items() if isinstance(channels, dict) else ())
+                         if isinstance(data, dict)}
+        view.mode = view.mode if view.mode in ("shared", "offset", "lane") else "shared"
+        view.order = [pid for pid in view.order if isinstance(pid, str)] if isinstance(view.order, list) else []
+        view.palette = {pid: index for pid, index in view.palette.items()
+                        if type(index) is int and index >= 0} if isinstance(view.palette, dict) else {}
+        view.digital = {pid: sorted({bit for bit in bits if type(bit) is int and 0 <= bit < 32})
+                        for pid, bits in view.digital.items() if isinstance(bits, list)} if isinstance(view.digital, dict) else {}
+        if not isinstance(view.trigger_position, (int, float)) or not 0 <= view.trigger_position <= 0.9:
+            view.trigger_position = 0.0
+        for key in ("y_min", "y_max"):
+            value = getattr(view, key)
+            if not isinstance(value, (int, float)) or not isfinite(value):
+                setattr(view, key, None)
+        return view
+
+
+@dataclass
 class Project:
     """一个工程 = 通道 + 设备 + 点位 + 示意图 + 存储设置。"""
 
@@ -784,6 +937,9 @@ class Project:
     periodic_writes: list[PeriodicWriteDef] = field(default_factory=list)
     #: 记事本内容（工具 →「记事本」）。跟着工程走，打包 .iprj 时一起带走。
     notes: str = ""
+    scope_view: ScopeView = field(default_factory=ScopeView)
+    home_view: str = "diagram"
+    workbench_points: list[str] = field(default_factory=list)
 
     # -------------------------------------------------- 查询辅助
 
@@ -837,6 +993,9 @@ class Project:
             "diagram": self.diagram.to_dict(),
             "periodic_writes": [p.to_dict() for p in self.periodic_writes],
             "notes": self.notes,
+            "scope_view": asdict(self.scope_view),
+            "home_view": self.home_view,
+            "workbench_points": list(self.workbench_points),
         }
 
     @classmethod
@@ -847,6 +1006,9 @@ class Project:
             history_retention_days=int(data.get("history_retention_days", 30)),
             storage=ProjectStorage.from_dict(data.get("storage")),
             diagram=DiagramDef.from_dict(data.get("diagram")),
+            scope_view=ScopeView.from_dict(data.get("scope_view")),
+            home_view="device" if data.get("home_view") == "device" else "diagram",
+            workbench_points=[pid for pid in (data.get("workbench_points") or []) if isinstance(pid, str)],
         )
         declared = data.get("folder_name")
         project.folder_name = declared.strip() if isinstance(declared, str) else ""

@@ -52,6 +52,7 @@ class DiagramCanvas(QWidget):
         self.offset = QPointF(0.0, 0.0)
         self._drag_from: QPointF | None = None
         self._hover: str = ""
+        self._alarm_badges = {}
         self._svg = None
         self._svg_path = ""
         #: 编辑模式：拖动节点会直接改坐标并发 nodeMoved（主页面保持只读）
@@ -85,6 +86,19 @@ class DiagramCanvas(QWidget):
         self.active_faults = active_faults
         self.open_editor = open_editor
         self.node_changed = node_changed
+
+    def set_alarm_badges(self, grouped) -> None:
+        if grouped != self._alarm_badges:
+            self._alarm_badges = grouped
+            self.update()
+
+    def _badge(self, node: DiagramNode, area: QRectF):
+        devices = [name for name in node.devices if self._alarm_badges.get(name)]
+        levels = [level for name in devices for level in self._alarm_badges[name]]
+        level = "critical" if "critical" in levels else "warning"
+        target = next((name for name in devices if level in self._alarm_badges[name]),
+                      devices[0] if devices else "")
+        return QRectF(area.right() - 27, area.top() + 2, 24, 17), target, len(levels), level
 
     def set_point_titles(self, titles: dict[str, str]) -> None:
         self.point_titles = dict(titles or {})
@@ -217,6 +231,11 @@ class DiagramCanvas(QWidget):
             return
         node_id = self._hit_test(event.position())
         node = self.diagram.node(node_id) if node_id else None
+        if node is not None and not self.editable:
+            badge, target, _, _ = self._badge(node, self._node_rect(node, QRectF(self.rect())))
+            if target and badge.contains(event.position()):
+                self.nodeActivated.emit("alarm", target)
+                return
         if node is not None and node.action and node.action != "none" and node.target:
             self.nodeActivated.emit(node.action, node.target)
             return
@@ -535,6 +554,13 @@ class DiagramCanvas(QWidget):
             painter.drawText(band, Qt.AlignCenter, text)
 
         self._draw_extra_values(painter, node, area)
+        badge, target, count, level = self._badge(node, area)
+        if target:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(theme.ALARM_LEVELS[level]))
+            painter.drawRoundedRect(badge, 5, 5)
+            painter.setPen(QColor("#111827"))
+            painter.drawText(badge, Qt.AlignCenter, str(count))
 
     def _draw_extra_values(
         self, painter: QPainter, node: DiagramNode, area: QRectF

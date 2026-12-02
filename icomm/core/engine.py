@@ -379,6 +379,7 @@ class AcquisitionEngine:
         self.tags = tag_table or TagTable()
         self.storage = storage
         self.alarms = alarm_engine or AlarmEngine()
+        self.test_alarms = AlarmEngine(source="test")
         self.statuses: dict[str, DeviceStatus] = {}
         self.running = False
         #: 由软件设置注入，见 icomm.core.settings
@@ -404,6 +405,7 @@ class AcquisitionEngine:
         self.running = True
         self.tags.clear()
         self.alarms.clear()
+        self.restore_alarms()
         self.statuses = {}
 
         for device in self.project.devices:
@@ -578,6 +580,7 @@ class AcquisitionEngine:
     def apply_results(self, device: DeviceDef, results: dict, duration_ms: float) -> None:
         changed: dict = {}
         failures = 0
+        last_error = ""
 
         for point in device.points:
             pid = point_id(device.name, point.name)
@@ -586,11 +589,14 @@ class AcquisitionEngine:
                 continue
             if not result.ok:
                 failures += 1
+                last_error = result.error or last_error
                 tv = self.tags.update(pid, None, QUALITY_BAD, result.error)
                 changed[pid] = tv
+                self.alarms.invalidate(device, point)
                 continue
 
-            tv = self.tags.update(pid, result.value, QUALITY_GOOD)
+            raw_value = getattr(result, "raw_value", None)
+            tv = self.tags.update(pid, result.value, QUALITY_GOOD, raw_value=raw_value)
             changed[pid] = tv
             if point.is_array:
                 if self.storage is not None and point.record and isinstance(result.value, list):
@@ -599,7 +605,7 @@ class AcquisitionEngine:
                     )
                 continue
             self._archive(pid, point, result.value)
-            self._check_alarm(device, point, result.value)
+            self._check_alarm(device, point, result.value, raw_value)
 
         if changed:
             self._notify_tags(changed)
@@ -607,8 +613,10 @@ class AcquisitionEngine:
         status = self.statuses.setdefault(device.name, DeviceStatus(name=device.name))
         if failures == len(device.points) and device.points:
             status.mark_error("全部点位读取失败", duration_ms)
+            self._check_communication_alarm(device, last_error or status.error)
         else:
             status.mark_ok(duration_ms)
+            self._check_communication_alarm(device, None)
         if self.on_device_state:
             self.on_device_state(status)
 
@@ -635,6 +643,8 @@ class AcquisitionEngine:
             self._notify_tags(changed)
 
     def mark_device_error(self, device: DeviceDef, error: str, duration_ms: float = 0.0) -> None:
+        self.alarms.invalidate(device)
+        self._check_communication_alarm(device, error)
         self.tags.mark_device(device.name, QUALITY_BAD, error)
         status = self.statuses.setdefault(device.name, DeviceStatus(name=device.name))
         status.mark_error(error, duration_ms)
@@ -685,21 +695,41 @@ class AcquisitionEngine:
 
     # -------------------------------------------------- 报警
 
-    def _check_alarm(self, device: DeviceDef, point: PointDef, value) -> None:
-        event = self.alarms.evaluate(device, point, value)
+    def _check_alarm(self, device: DeviceDef, point: PointDef, value, raw_value=None) -> None:
+        for event in self.alarms.evaluate_point(device, point, value, raw_value):
+            self._publish_alarm(event)
+
+    def _check_communication_alarm(self, device: DeviceDef, error: str | None) -> None:
+        if self.running and device.enabled:
+            self._publish_alarm(self.alarms.communication(device, error))
+
+    def restore_alarms(self) -> None:
+        if self.storage is not None:
+            self.alarms.restore(self.storage.query_alarms(
+                limit=-1, only_active=True, source="runtime", lifecycle_only=True,
+            ))
+            self.alarms.set_shelves(self.storage.alarm_shelves())
+
+    def test_alarm_value(self, device: DeviceDef, point: PointDef, value) -> None:
+        for event in self.test_alarms.evaluate_point(device, point, value, value):
+            self._publish_alarm(event)
+
+    def acknowledge_alarms(self, ids, operator: str, note: str) -> None:
+        if self.storage is None:
+            return
+        for event_id in self.storage.acknowledge_alarms(ids, operator, note):
+            self._publish_alarm(self.alarms.acknowledge(event_id))
+            self._publish_alarm(self.test_alarms.acknowledge(event_id))
+
+    def reset_alarm(self, event_id: str) -> None:
+        self._publish_alarm(self.alarms.reset(event_id))
+        self._publish_alarm(self.test_alarms.reset(event_id))
+
+    def _publish_alarm(self, event: AlarmEvent | None) -> None:
         if event is None:
             return
         if self.storage is not None:
-            self.storage.add_alarm(
-                pid=event.pid,
-                device=event.device,
-                tag=event.tag,
-                level=event.level,
-                message=event.message,
-                value=event.value,
-                active=event.active,
-                ts=event.timestamp,
-            )
+            self.storage.record_alarm(event)
         if self.on_alarm:
             self.on_alarm(event)
 

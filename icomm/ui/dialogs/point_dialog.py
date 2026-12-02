@@ -54,6 +54,7 @@ class PointDialog(QDialog):
     periodicStopRequested = Signal(str)
     #: 请求到「设备与点位」页编辑这个点位的定义
     definitionRequested = Signal(str)
+    alarmRequested = Signal(str)
 
     def __init__(
         self,
@@ -90,6 +91,10 @@ class PointDialog(QDialog):
         root.setSpacing(10)
 
         root.addWidget(self._build_header())
+        alarm = QPushButton("编辑报警规则…")
+        alarm.setEnabled(not point.is_array)
+        alarm.clicked.connect(lambda: self.alarmRequested.emit(self.pid))
+        root.addWidget(alarm)
         if self._bit_labels:
             root.addWidget(self._build_bitmap())
         if self._commands:

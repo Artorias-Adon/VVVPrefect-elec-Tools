@@ -24,7 +24,7 @@ settings.json
 logs/
 *.log
 
-# 工程仓库：正常在软件目录**外面**（VSCodeWorkspace/VVPproject），
+# 工程仓库通常在软件目录外面，
 # 万一被建到目录里也不该进版本库
 VVPproject/
 _本机归档/

@@ -233,12 +233,12 @@ class ProjectHomeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        # 造一个"软件目录"：<tmp>/VSCodeWorkspace/VVVPrefect-elec-Tools
-        self.workspace = os.path.join(self.tmp.name, "VSCodeWorkspace")
+        # 在隔离的临时工作区模拟软件目录与相邻的工程仓库。
+        self.workspace = os.path.join(self.tmp.name, "workspace")
         self.base = os.path.join(self.workspace, "VVVPrefect-elec-Tools")
         os.makedirs(self.base)
         # 查找会从"当前工作目录"再找一遍，这里切到临时目录，
-        # 免得测试受真实仓库位置影响（本机上 SoftwareWorkspace/VVPproject 是真实存在的）
+        # 避免测试受到实际工程仓库位置的影响。
         previous = os.getcwd()
         self.addCleanup(os.chdir, previous)
         os.chdir(self.workspace)

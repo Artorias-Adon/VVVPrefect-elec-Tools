@@ -18,6 +18,7 @@ from .models import (
     Project,
     ProjectStorage,
     default_channel_options,
+    point_id,
 )
 
 PROJECT_VERSION = 1
@@ -650,6 +651,8 @@ def sample_diagram_for(project: Project) -> DiagramDef:
     都没有就回落到 :data:`DEFAULT_SAMPLE` —— 「载入示例图」要给的是一张能改的
     起点图，空白工程点了也不该什么都不给。
     """
+    if project.home_view == "device" and len(project.devices) == 1:
+        return device_bench_diagram(project.devices[0])
     builder = BUILTIN_SAMPLES.get(project.name)
     if builder is not None:
         diagram = builder().diagram
@@ -699,4 +702,33 @@ def blank_project(name: str = "新建工程", folder_name: str = "") -> Project:
             points=[PointDef(name="变量1", label="变量1", address=0)],
         )
     )
+    return project
+
+
+def device_bench_diagram(device: DeviceDef) -> DiagramDef:
+    point = next((point for point in device.points if point.display != "none" and not point.is_array), None)
+    return DiagramDef(
+        nodes=[
+            DiagramNode("pc", symbol="text", label="PC", x=0.17, y=0.48, w=0.18, h=0.22),
+            DiagramNode("board", symbol="dsp", label=device.name, x=0.50, y=0.48, w=0.22, h=0.24,
+                        action="device", target=device.name,
+                        value_point=point_id(device.name, point.name) if point else "",
+                        unit=point.unit if point else ""),
+            DiagramNode("load", symbol="motor", label="电机 / 负载", x=0.83, y=0.48, w=0.18, h=0.22),
+        ],
+        links=[DiagramLink("pc", "board", label="通信"), DiagramLink("board", "load", label="试验回路")],
+    )
+
+
+def single_device_project() -> Project:
+    project = blank_project("单设备调试")
+    project.home_view = "device"
+    channel, device = project.channels[0], project.devices[0]
+    channel.link = "rtu"
+    channel.options = default_channel_options("rtu")
+    channel.options.update(baudrate=9600, parity="N", bytesize=8, stopbits=1)
+    device.name = "待配置板卡"
+    device.points[0].display = "card"
+    project.workbench_points = [point_id(device.name, device.points[0].name)]
+    project.diagram = device_bench_diagram(device)
     return project

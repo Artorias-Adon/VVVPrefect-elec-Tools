@@ -75,6 +75,33 @@ class RoundTripTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, "p.csv")
 
+    def test_scope_styles_roundtrip_and_old_tables_preserve_them(self):
+        project = project_io.sst_project()
+        device, point = project.scope_points()[0]
+        point.scope_color, point.scope_line_width, point.scope_line_style = "#f87935", 2.5, "dashdot"
+        csv_table.export_csv(project, self.path)
+        restored = Project()
+        self.assertTrue(csv_table.import_csv(restored, self.path).ok)
+        loaded = restored.device(device.name).point(point.name)
+        self.assertEqual((loaded.scope_color, loaded.scope_line_width, loaded.scope_line_style),
+                         ("#f87935", 2.5, "dashdot"))
+
+        old_columns = [name for name in csv_table.CSV_COLUMNS if not name.startswith("曲线")]
+        rows = csv_table.export_rows(project)
+        _write_csv(self.path, rows, old_columns)
+        self.assertFalse(csv_table.csv_differs_from_disk(project, self.path))
+        rows[0]["备注"] = "用户在旧版参数表的编辑"
+        _write_csv(self.path, rows, old_columns)
+        self.assertTrue(csv_table.csv_differs_from_disk(project, self.path))
+        self.assertTrue(csv_table.import_csv(project, self.path).ok)
+        self.assertEqual((point.scope_color, point.scope_line_width, point.scope_line_style),
+                         ("#f87935", 2.5, "dashdot"))
+
+        row = next(row for row in rows if row["设备"] == device.name and row["点号"] == point.name)
+        row.update({"曲线颜色": "", "曲线线宽": "", "曲线线型": ""})
+        self.assertTrue(csv_table.import_rows(project, [row]).ok)
+        self.assertEqual((point.scope_color, point.scope_line_width, point.scope_line_style), ("", 0, "solid"))
+
     def test_sst_roundtrip_preserves_everything(self):
         source = project_io.sst_project()
         csv_table.export_csv(source, self.path)

@@ -16,7 +16,7 @@ import inspect
 from typing import Any, Iterable
 
 from .. import serial_ports
-from ..codec import registers_to_value, value_to_registers
+from ..codec import decode, registers_to_value, to_engineering, value_to_registers
 from ..models import BIT_REGISTERS, DeviceDef, PointDef, word_count
 from .base import (
     ChannelDriver,
@@ -374,14 +374,9 @@ class ModbusDriver(ChannelDriver):
                     chunk = payload[offset : offset + width]
                     if len(chunk) < width:
                         raise DriverError("响应长度不足")
-                    value = registers_to_value(
-                        list(chunk),
-                        point.data_type,
-                        point.word_order,
-                        point.scale,
-                        point.offset,
-                    )
-                    results[point.name] = PointResult(tag=point.name, value=value, ok=True)
+                    raw = decode(list(chunk), point.data_type, point.word_order)
+                    value = to_engineering(raw, point.scale, point.offset)
+                    results[point.name] = PointResult(tag=point.name, value=value, raw_value=raw)
                 except Exception as exc:
                     results[point.name] = PointResult(
                         tag=point.name, ok=False, error=str(exc)

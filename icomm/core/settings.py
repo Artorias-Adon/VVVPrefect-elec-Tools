@@ -96,6 +96,7 @@ class AppSettings:
     scope_timebase_s: float = 5.0
     #: 示波器默认显示全部点位（关掉则只显示工程里标记过"示波器=是"的点位）
     scope_show_all_points: bool = False
+    alarm_sound: bool = False
     #: 运行监视页每个点位的趋势缓存上限
     trend_max_points: int = 6000
 

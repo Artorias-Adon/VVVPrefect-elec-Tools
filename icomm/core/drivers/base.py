@@ -58,6 +58,7 @@ class PointResult:
     value: float | bool | None = None
     ok: bool = True
     error: str = ""
+    raw_value: float | int | bool | None = None
 
 
 class ChannelDriver(ABC):

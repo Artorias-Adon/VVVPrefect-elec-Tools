@@ -148,11 +148,21 @@ class TrendPage(QWidget):
             return
         span = float(self.span_combo.currentData())
         end = time.time()
-        data = self.storage.query_history(pids, end - span, end, limit=50000)
+        self._load_period(pids, end - span, end)
+
+    def show_alarm_period(self, pid: str, timestamp: float, clear_timestamp: float | None) -> None:
+        if self.storage is None or self.project.find_point(pid) is None:
+            self.info.setText("该报警点位没有可用的历史趋势")
+            return
+        self.picker.select_only(pid)
+        self._load_period([pid], timestamp - 60, max(timestamp, clear_timestamp or timestamp) + 60)
+
+    def _load_period(self, pids, start: float, end: float) -> None:
+        data = self.storage.query_history(pids, start, end, limit=50000)
         total = 0
         for pid, samples in data.items():
             self.chart.load_history(pid, samples)
             total += len(samples)
         # 历史区间通常远大于实时窗口，自动放宽横轴
-        self.chart.set_window(max(span, float(self.window_combo.currentData())))
+        self.chart.set_window(max(end - start, float(self.window_combo.currentData())))
         self.info.setText(f"已载入 {total} 个历史点")

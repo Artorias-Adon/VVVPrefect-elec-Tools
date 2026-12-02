@@ -58,6 +58,8 @@ class Notice:
     text: str = ""
     at: float = field(default_factory=time.time)
     read: bool = False
+    alarm_device: str = ""
+    alarm_event_id: str = ""
 
     @property
     def important(self) -> bool:
@@ -224,6 +226,15 @@ class NotificationPopup(QFrame):
         self.list.setMaximumHeight(320)
         self.list.itemClicked.connect(self._on_item_clicked)
         layout.addWidget(self.list, 1)
+        self._selected_notice = None
+        actions = QHBoxLayout()
+        self.show_alarm = QPushButton("跳到报警")
+        self.ack_alarm = QPushButton("确认报警…")
+        self.show_alarm.clicked.connect(lambda: self._alarm_action(False))
+        self.ack_alarm.clicked.connect(lambda: self._alarm_action(True))
+        actions.addWidget(self.show_alarm)
+        actions.addWidget(self.ack_alarm)
+        layout.addLayout(actions)
 
         self.empty = QLabel("还没有通知。报警、设备掉线、数据记录/录音/录波结束时会在这里提示。")
         self.empty.setWordWrap(True)
@@ -245,14 +256,24 @@ class NotificationPopup(QFrame):
             item.setToolTip(notice.text or notice.title)
             self.list.addItem(item)
         self.empty.setVisible(not notices)
+        selected = next((notice for notice in notices if id(notice) == self._selected_notice), None)
+        self.show_alarm.setEnabled(bool(selected and selected.alarm_device))
+        self.ack_alarm.setEnabled(bool(selected and selected.alarm_event_id))
         self.count_label.setText(
             f"（{self.center.unread_count()} 条未读）" if self.center.unread_count() else ""
         )
         self.adjustSize()
 
     def _on_item_clicked(self, item: QListWidgetItem) -> None:
-        self.center.mark_read(id_of=item.data(Qt.UserRole))
+        self._selected_notice = item.data(Qt.UserRole)
+        self.center.mark_read(id_of=self._selected_notice)
         self.refresh()
+
+    def _alarm_action(self, acknowledge: bool) -> None:
+        notice = next((row for row in self.center.notices() if id(row) == self._selected_notice), None)
+        if notice and notice.alarm_device:
+            self.hide()
+            self.center.alarmAction.emit(notice.alarm_device, notice.alarm_event_id, acknowledge)
 
     def show_below(self, widget: QWidget) -> None:
         """贴着按钮显示：右对齐、在按钮下方。"""
@@ -268,6 +289,7 @@ class NotificationCenter(QWidget):
 
     #: 通知有变化（新增 / 已读 / 清空）
     changed = Signal()
+    alarmAction = Signal(str, str, bool)
 
     def __init__(self, parent: QWidget | None = None, limit: int = MAX_NOTICES) -> None:
         super().__init__(parent)
@@ -297,12 +319,14 @@ class NotificationCenter(QWidget):
         """未读里"故障/报警"级的条数（决定要不要闪）。"""
         return sum(1 for notice in self._notices if not notice.read and notice.important)
 
-    def add(self, level: str, title: str, text: str = "") -> Notice:
+    def add(self, level: str, title: str, text: str = "", *, alarm_device="", alarm_event_id="") -> Notice:
         """加一条通知（级别不在 LEVELS 里按 info 处理）。"""
         notice = Notice(
             level=level if level in LEVELS else "info",
             title=str(title),
             text=str(text or ""),
+            alarm_device=alarm_device,
+            alarm_event_id=alarm_event_id,
         )
         self._notices.insert(0, notice)
         del self._notices[self._limit :]

@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from ..core.codec import format_value
 from . import theme
+from .scope_canvas import curve_pen, point_curve_color
 
 
 def _quality_color(quality: str) -> str:
@@ -190,6 +191,8 @@ class ValueCard(PointWidget):
         # 位定义优先：两个都填时按位掩码显示。
         self._code_labels = point.code_labels()
         self._codes_mode = bool(self._code_labels) and not self._bits_mode
+        if not (self._bits_mode or self._codes_mode):
+            self.value_label.setObjectName("measurementValue")
         self._code_value = None
         self._code_headline = ""
 
@@ -579,8 +582,9 @@ class WaveCard(PointWidget):
 
     doubleClicked = Signal(str)
 
-    def __init__(self, pid: str, point, parent: QWidget | None = None) -> None:
+    def __init__(self, pid: str, point, parent: QWidget | None = None, *, palette_index: int | None = None) -> None:
         super().__init__(pid, point, parent)
+        self._palette_index = palette_index
         self._values: list[float] = []
         self._quality = "bad"
         self.setObjectName("waveCard")
@@ -650,7 +654,11 @@ class WaveCard(PointWidget):
             )
             for index, value in enumerate(self._values)
         ]
-        painter.setPen(QPen(QColor(self.point.scope_color or theme.ACCENT_ALT), 1.4))
+        fallback = theme.series_color(self._palette_index) if self._palette_index is not None else theme.ACCENT_ALT
+        painter.setPen(curve_pen(
+            point_curve_color(self.point, fallback),
+            self.point.scope_line_width or 1.4, self.point.scope_line_style,
+        ))
         painter.drawPolyline(QPolygonF(points))
 
 
@@ -1049,3 +1057,10 @@ class SeriesPicker(QWidget):
 
     def selected(self) -> list[str]:
         return [self._pid_map[b] for b in self._boxes if b.isChecked()]
+
+    def select_only(self, pid: str) -> None:
+        for box, key in self._pid_map.items():
+            box.blockSignals(True)
+            box.setChecked(key == pid)
+            box.blockSignals(False)
+        self._emit()

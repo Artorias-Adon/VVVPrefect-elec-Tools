@@ -13,23 +13,29 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QPushButton, QToolBar, QToolButton  # noqa: E402
+from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtWidgets import QColorDialog, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QPushButton, QToolBar, QToolButton, QWidget  # noqa: E402
 
 from icomm import APP_SHORT  # noqa: E402
 from icomm.core import project as project_io  # noqa: E402
 from icomm.core import csv_table, project_store, writers  # noqa: E402
-from icomm.core.models import Project  # noqa: E402
+from icomm.core.models import PointDef, Project  # noqa: E402
 from icomm.core.settings import AppSettings  # noqa: E402
 from icomm.core import settings as app_settings  # noqa: E402
 from icomm.core.tags import TagValue  # noqa: E402
 from icomm.ui import theme  # noqa: E402
+from icomm.ui.widgets import ValueCard  # noqa: E402
 from icomm.ui.main_window import NAV_ITEMS  # noqa: E402
 from icomm.ui.dialogs.appearance_editor import ColorButton, AppearanceEditor  # noqa: E402
 from icomm.ui.dialogs.channel_editor import ChannelEditor  # noqa: E402
+from icomm.ui.dialogs.curve_style import CurveStyleDialog  # noqa: E402
+from icomm.ui.tools.mini_scope import MiniScopeWindow  # noqa: E402
 from icomm.ui.dialogs.control_panel import (  # noqa: E402
     DeviceControlPanel,
     PointControlPanel,
@@ -234,6 +240,20 @@ class AppearanceTest(unittest.TestCase):
         self.assertEqual(theme.series_color(0), theme.SERIES_COLORS[0])
         self.assertEqual(theme.series_color(count), theme.SERIES_COLORS[0])
 
+    def test_edited_palette_slot_survives_theme_export(self):
+        appearance = theme.Appearance()
+        appearance.palette.series = ("#654321", "#112233")
+        editor = AppearanceEditor(appearance)
+        editor.series_combo.setCurrentIndex(1)
+        with patch.object(QColorDialog, "getColor", return_value=QColor("#fa834b")):
+            editor.series_button.click()
+        saved, warnings = theme.parse_theme_text(theme.theme_to_text(editor.current_appearance()))
+        self.assertEqual(warnings, [])
+        self.assertEqual(saved.palette.series, ("#654321", "#fa834b"))
+        self.assertEqual(editor.preset_combo.currentData(), "自定义")
+        editor.follow_box.setChecked(True)
+        self.assertFalse(editor.series_button.isEnabled())
+
     def test_appearance_survives_settings_roundtrip(self):
         settings = AppSettings(appearance=theme.Appearance(font_size=15, density="宽松").to_dict())
         restored = AppSettings.from_dict(settings.to_dict())
@@ -256,6 +276,39 @@ class AppearanceTest(unittest.TestCase):
         appearance = editor.current_appearance()
         self.assertEqual(appearance.palette.bg, "#f2f4f7")
         self.assertEqual(appearance.font_size, 17, "换主题不该把字号也改掉")
+
+    def test_instrument_themes_can_be_previewed_and_exported(self):
+        editor = AppearanceEditor(theme.Appearance())
+        for name in ("石墨琥珀", "午夜鸢尾", "青瓷", "暖砂"):
+            with self.subTest(preset=name):
+                index = editor.preset_combo.findData(name)
+                self.assertGreaterEqual(index, 0)
+                self.assertFalse(editor.preset_combo.itemIcon(index).isNull())
+                editor.preset_combo.setCurrentIndex(index)
+                exported = theme.theme_to_text(editor.current_appearance())
+                loaded, warnings = theme.parse_theme_text(exported)
+                self.assertEqual(warnings, [])
+                self.assertEqual(loaded.palette, theme.PRESETS[name])
+                self.assertEqual(len(set(loaded.palette.series)), 8)
+
+    def test_external_palette_shows_custom_swatch_and_keeps_its_name(self):
+        palette = theme.PRESETS["青瓷"].copy()
+        palette.name = "工作台配色"
+        editor = AppearanceEditor(theme.Appearance(palette=palette))
+        combo = editor.preset_combo
+        self.assertEqual(combo.currentData(), "自定义")
+        self.assertFalse(combo.itemIcon(combo.currentIndex()).isNull())
+        self.assertEqual(editor.current_appearance().palette.name, "工作台配色")
+
+    def test_numeric_card_readout_scales_with_the_theme_font(self):
+        host = QWidget()
+        self.addCleanup(host.close)
+        card = ValueCard("电表.电压", PointDef("电压"), host)
+        for size in (12, 16):
+            host.setStyleSheet(theme.build_stylesheet(theme.Appearance(font_size=size)))
+            card.set_value(230)
+            card.value_label.ensurePolished()
+            self.assertEqual(card.value_label.font().pixelSize(), size * 2)
 
     def test_colour_button_reports_change(self):
         button = ColorButton("accent", "#123456")
@@ -1042,6 +1095,101 @@ class MainWindowControlIntegrationTest(unittest.TestCase):
         self.assertIn(CTRL_PID, entries)
         self.assertIn(FUNC_PID, entries, "位定义的可写点位也该算可控")
         self.assertNotIn("储能变流器PCS.直流母线电压", entries, "只读遥测不该算可控")
+
+    def test_scope_style_from_button_to_paused_mini_scope_and_saved_project(self):
+        page = self.window.scope_page
+        channel = next(c for c in page.canvas.channels if c.is_array)
+        page.add_point(channel.pid)
+        page.on_tags({channel.pid: TagValue(pid=channel.pid, value=[1., 4., 2.] * 40)})
+        zoom = page.timebase_combo.findText("2 点/格")
+        self.assertGreaterEqual(zoom, 0)
+        page.timebase_combo.setCurrentIndex(zoom)
+        timebase = page.canvas.sec_per_div
+        samples = channel.values
+        mini = MiniScopeWindow(self.window.tool_context())
+        self.addCleanup(mini.close)
+        mini.pause_box.setChecked(True)
+
+        def choose(dialog):
+            dialog.color_button.click()
+            dialog.width_box.setValue(3)
+            dialog.style_combo.setCurrentIndex(dialog.style_combo.findData("dash"))
+            return CurveStyleDialog.Accepted
+
+        with patch.object(QColorDialog, "getColor", return_value=QColor("#f98746")), \
+             patch.object(CurveStyleDialog, "exec", choose):
+            page.curve_style_button.click()
+        self.assertTrue(self.window._dirty)
+        self.assertIs(channel.values, samples)
+        self.assertEqual(page.canvas.sec_per_div, timebase)
+        for shown in (channel, mini.canvas.channel(channel.pid)):
+            self.assertEqual(shown.pen().color().name(), "#f98746")
+            self.assertEqual(shown.pen(1).widthF(), 3)
+            self.assertEqual(shown.pen().style(), Qt.DashLine)
+        with patch.object(QMessageBox, "question", side_effect=AssertionError("内部改色无需覆盖确认")):
+            self.window.save_project()
+        restored, _ = project_store.open_project(self.window.paths.project_file)
+        point = restored.find_point(channel.pid)[1]
+        self.assertEqual((point.scope_color, point.scope_line_width, point.scope_line_style),
+                         ("#f98746", 3, "dash"))
+
+        def cancel_reset(dialog):
+            dialog._reset()
+            return CurveStyleDialog.Rejected
+
+        def confirm_reset(dialog):
+            dialog._reset()
+            return CurveStyleDialog.Accepted
+
+        page.add_point(channel.pid)
+        with patch.object(CurveStyleDialog, "exec", cancel_reset):
+            page.curve_style_button.click()
+        self.assertEqual(mini.canvas.channel(channel.pid).color, "#f98746")
+        with patch.object(CurveStyleDialog, "exec", confirm_reset):
+            page.curve_style_button.click()
+        reset = page.canvas.channel(channel.pid)
+        self.assertEqual(reset.color, theme.series_color(reset.palette_index))
+        self.assertEqual(reset.pen(1).widthF(), 1)
+        self.assertEqual(reset.pen().style(), Qt.SolidLine)
+
+    def test_iprj_save_as_includes_unsaved_style_and_leaves_source_intact(self):
+        device, point = self.project.scope_points()[0]
+        previous = point.scope_color
+        point.scope_color, point.scope_line_style = "#1b6892", "dot"
+        packed = writers.IprjWriter().write(self.project, self.window.paths, os.path.join(self.tmp.name, "style.iprj"))
+        extract = os.path.join(self.tmp.name, "extract-styled-project")
+        reopened, paths = project_store.open_project(packed, workdir=extract)
+        restored = reopened.device(device.name).point(point.name)
+        self.assertEqual((restored.scope_color, restored.scope_line_style), ("#1b6892", "dot"))
+        self.assertFalse(csv_table.csv_differs_from_disk(reopened, paths.csv_file))
+        source, _ = project_store.open_project(self.window.paths.project_file)
+        self.assertEqual(source.device(device.name).point(point.name).scope_color, previous)
+
+    def test_scope_preview_and_cancel_keep_data_and_restore_auto_color(self):
+        page = self.window.scope_page
+        channel = next(c for c in page.canvas.channels if c.is_array)
+        channel.point.scope_color = ""
+        channel.refresh_style()
+        color = channel.color
+        samples = [0., 3., 0.] * 40
+        page.on_tags({channel.pid: TagValue(pid=channel.pid, value=samples)})
+        zoom = page.timebase_combo.findText("2 点/格")
+        self.assertGreaterEqual(zoom, 0)
+        page.timebase_combo.setCurrentIndex(zoom)
+        timebase = page.canvas.sec_per_div
+        dialog = self.window.settings_dialog(0)
+        self.addCleanup(dialog.deleteLater)
+        editor = dialog.appearance_editor
+        editor.series_combo.setCurrentIndex(channel.palette_index % editor.series_combo.count())
+        with patch.object(QColorDialog, "getColor", return_value=QColor("#da55cc")):
+            editor.series_button.click()
+        dialog._emit_appearance_changed()
+        self.assertEqual(channel.color, "#da55cc")
+        dialog.reject()
+        self.assertIs(page.canvas.channel(channel.pid), channel)
+        self.assertEqual(channel.values, samples)
+        self.assertEqual(page.canvas.sec_per_div, timebase)
+        self.assertEqual(channel.color, color)
 
     def test_build_point_menu_offers_control_panel(self):
         menu = self.window.build_point_menu(CTRL_PID)

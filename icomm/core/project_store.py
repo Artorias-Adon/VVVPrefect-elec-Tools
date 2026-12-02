@@ -567,6 +567,20 @@ def suggest_folder_name(home: str, project, ignore: str = "") -> str:
 # --------------------------------------------------------------- 保存
 
 
+def csv_has_external_edits(project: Project, paths: ProjectPaths) -> bool:
+    """表与内存不同但仍与上次保存的工程相同，说明改动来自软件内。"""
+    if not csv_table.csv_differs_from_disk(project, paths.csv_file):
+        return False
+    try:
+        previous = _load_project_file(paths.project_file)
+        previous_csv = resolve(previous, paths.project_file).csv_file
+        if os.path.normcase(previous_csv) != os.path.normcase(paths.csv_file):
+            return True
+        return csv_table.csv_differs_from_disk(previous, paths.csv_file)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return True
+
+
 def save_project(
     project: Project,
     paths: ProjectPaths,
@@ -583,6 +597,8 @@ def save_project(
     if not paths.project_file:
         raise ValueError("没有工程文件路径，请先「另存为」")
 
+    if export_csv:
+        result.csv_external_changes = csv_has_external_edits(project, paths)
     os.makedirs(os.path.dirname(paths.project_file) or ".", exist_ok=True)
     payload = {"version": FORMAT_VERSION, **project.to_dict()}
     with open(paths.project_file, "w", encoding="utf-8") as fh:
@@ -590,7 +606,6 @@ def save_project(
     result.files.append(paths.project_file)
 
     if export_csv:
-        result.csv_external_changes = csv_table.csv_differs_from_disk(project, paths.csv_file)
         if result.csv_external_changes and not overwrite_external_csv:
             pass
         else:
@@ -756,7 +771,7 @@ def save_project_as_iprj(
 ) -> str:
     """把整个工程打成 ``.iprj`` 单文件包。
 
-    先确保磁盘上的工程目录是最新的，再打包。
+    将内存里的工程定义写入新包，源工程目录仍保留上次保存的内容。
     """
     target = os.path.abspath(target)
     if not target.lower().endswith(IPRJ_SUFFIX):
@@ -772,13 +787,13 @@ def save_project_as_iprj(
                 shutil.copy2(source, working.db_file)
             except OSError:
                 pass
-    return pack_iprj(working, target)
+    return pack_iprj(working, target, project=project)
 
 
 # --------------------------------------------------------------- .iprj 打包
 
 
-def pack_iprj(paths: ProjectPaths, iprj_path: str) -> str:
+def pack_iprj(paths: ProjectPaths, iprj_path: str, *, project: Project | None = None) -> str:
     """把工程目录打包成 .iprj（ZIP 容器，内部扁平），原子替换目标文件。"""
     iprj_path = os.path.abspath(iprj_path)
     os.makedirs(os.path.dirname(iprj_path) or ".", exist_ok=True)
@@ -800,12 +815,20 @@ def pack_iprj(paths: ProjectPaths, iprj_path: str) -> str:
         DB_NAME: paths.db_file,
         SVG_NAME: os.path.join(paths.config_dir or paths.root, SVG_NAME),
     }
+    overrides: dict[str, bytes] = {}
+    if project is not None:
+        payload = {"version": FORMAT_VERSION, **project.to_dict()}
+        overrides[PROJECT_NAME] = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        if not csv_has_external_edits(project, paths):
+            overrides[CSV_NAME] = csv_table.export_text(project).encode("utf-8-sig")
 
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(MANIFEST_NAME, json.dumps(manifest, ensure_ascii=False, indent=2))
         for name in _PACK_FILES:
             candidate = sources.get(name, "")
-            if candidate and os.path.exists(candidate):
+            if name in overrides:
+                zf.writestr(name, overrides[name])
+            elif candidate and os.path.exists(candidate):
                 zf.write(candidate, name)
     os.replace(tmp, iprj_path)
     return iprj_path

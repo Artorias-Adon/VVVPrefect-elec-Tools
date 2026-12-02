@@ -30,6 +30,7 @@ class TagValue:
     quality: str = QUALITY_BAD
     timestamp: float = 0.0
     error: str = ""
+    raw_value: Any = None
 
     @property
     def good(self) -> bool:
@@ -76,6 +77,7 @@ class TagTable:
         value: Any,
         quality: str = QUALITY_GOOD,
         error: str = "",
+        raw_value: Any = None,
     ) -> TagValue:
         with self._lock:
             tv = self._values.get(pid)
@@ -86,6 +88,7 @@ class TagTable:
             tv.quality = quality
             tv.timestamp = time.time()
             tv.error = error
+            tv.raw_value = raw_value
             return tv
 
     def snapshot(self) -> dict[str, TagValue]:
@@ -174,8 +177,11 @@ class DeviceStatus:
     timeout_count: int = 0
     #: 最近若干轮有没有回应（True=有回应），算"最近丢包率"用
     recent: deque[bool] = field(default_factory=lambda: deque(maxlen=RECENT_WINDOW))
+    recovery_count: int = 0
 
     def mark_ok(self, duration_ms: float) -> None:
+        if not self.connected and self.error_count:
+            self.recovery_count += 1
         self.connected = True
         self.error = ""
         self.state = "正常"

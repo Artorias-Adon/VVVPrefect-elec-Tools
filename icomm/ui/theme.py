@@ -6,6 +6,7 @@
 **默认配色是「天蓝」**（:data:`PRESETS` 里的「天蓝」，字段默认值就是它），
 另配了「纯黑蓝调」/「纯白蓝调」（近黑底 / 白底 + 蓝强调色）；
 老主题（深色工业 / 深蓝夜间 / 浅色办公 / 高对比现场）都还在，随时切回来。
+石墨琥珀、午夜鸢尾、青瓷和暖砂各自配有八种曲线色、两级网格和两支光标。
 预设名改过一轮（开源前把带第三方品牌的名字换成了中性名），
 老 settings.json 里的旧名字由 :data:`PRESET_ALIASES` 兜住。
 
@@ -159,7 +160,7 @@ class Palette:
         for spec in fields(self):
             if spec.name == "series":
                 kept = tuple(item for item in self.series if is_color(item))
-                if len(kept) != len(self.series):
+                if not kept or len(kept) != len(self.series):
                     problems.append("series")
                     self.series = kept or fallback.series
                 continue
@@ -513,6 +514,194 @@ PRESETS: dict[str, Palette] = {
         lamp_off="#4a4a4a",
         node_bg="#141414",
     ),
+    "石墨琥珀": Palette(
+        name="石墨琥珀",
+        bg="#161614",
+        bg_panel="#20201d",
+        bg_card="#2c2b25",
+        bg_input="#141412",
+        border="#4c493d",
+        text="#f6f0df",
+        text_dim="#c1b8a4",
+        accent="#986b23",
+        accent_alt="#2d747a",
+        accent_hover="#89601c",
+        button_hover="#39372e",
+        button_pressed="#22211c",
+        button_disabled_text="#928b77",
+        button_disabled_border="#3c3a31",
+        danger="#b43d48",
+        danger_hover="#a33240",
+        header_bg="#333128",
+        input_button_bg="#292821",
+        input_button_hover="#3d3a2f",
+        table_alt="#25251f",
+        table_selection="#53432b",
+        scrollbar_handle="#68624e",
+        scrollbar_hover="#8a7d60",
+        quality_good="#84d6a3",
+        quality_bad="#ff8d91",
+        quality_stale="#ffb364",
+        quality_uncertain="#e8c773",
+        alarm_info="#80cbc8",
+        alarm_warning="#ffb364",
+        alarm_critical="#ff8d91",
+        series=(
+            "#f3c77a", "#76cdc9", "#afa8fa", "#e99bc3",
+            "#9dd58c", "#86b9fb", "#f39973", "#d8dbc1",
+        ),
+        canvas_bg="#141410",
+        grid_minor="#24241e",
+        grid_major="#38372b",
+        cursor_a="#ffdf9a",
+        cursor_b="#a6efec",
+        wire_ac="#eab76c",
+        wire_dc="#73c9cc",
+        wire_signal="#a29c8a",
+        lamp_off="#414039",
+        node_bg="#2b2a23",
+    ),
+    "午夜鸢尾": Palette(
+        name="午夜鸢尾",
+        bg="#191725",
+        bg_panel="#211e31",
+        bg_card="#2d2940",
+        bg_input="#171522",
+        border="#514965",
+        text="#f3edff",
+        text_dim="#c0b5d3",
+        accent="#825aab",
+        accent_alt="#38748d",
+        accent_hover="#745099",
+        button_hover="#3b344e",
+        button_pressed="#241f33",
+        button_disabled_text="#968ba9",
+        button_disabled_border="#3b354d",
+        danger="#b33b5d",
+        danger_hover="#a33252",
+        header_bg="#342d48",
+        input_button_bg="#2b263c",
+        input_button_hover="#423853",
+        table_alt="#282337",
+        table_selection="#493957",
+        scrollbar_handle="#685978",
+        scrollbar_hover="#887399",
+        quality_good="#80dab5",
+        quality_bad="#ff8ba5",
+        quality_stale="#ffbe74",
+        quality_uncertain="#ecd48a",
+        alarm_info="#a5c9ff",
+        alarm_warning="#ffbe74",
+        alarm_critical="#ff8ba5",
+        series=(
+            "#c3a4ff", "#75dadd", "#f7b777", "#ed98c1",
+            "#98d49f", "#88b1ff", "#d8d596", "#f1e8ff",
+        ),
+        canvas_bg="#151320",
+        grid_minor="#241f32",
+        grid_major="#382e48",
+        cursor_a="#ffda93",
+        cursor_b="#99f0ef",
+        wire_ac="#edb378",
+        wire_dc="#81cfdc",
+        wire_signal="#a39ab6",
+        lamp_off="#443d52",
+        node_bg="#2c273e",
+    ),
+    "青瓷": Palette(
+        name="青瓷",
+        bg="#e7f0ec",
+        bg_panel="#f2f7f4",
+        bg_card="#ffffff",
+        bg_input="#fbfdfc",
+        border="#afc7bc",
+        text="#173c39",
+        text_dim="#476762",
+        accent="#126660",
+        accent_alt="#2e6084",
+        accent_hover="#0b5753",
+        button_hover="#deece5",
+        button_pressed="#c9e0d5",
+        button_disabled_text="#667d75",
+        button_disabled_border="#c3d4cb",
+        danger="#a63543",
+        danger_hover="#912c39",
+        header_bg="#d7e7dd",
+        input_button_bg="#e4efe8",
+        input_button_hover="#cde1d6",
+        table_alt="#e9f2ed",
+        table_selection="#c9e5d9",
+        scrollbar_handle="#95b6a9",
+        scrollbar_hover="#749a8d",
+        quality_good="#17663b",
+        quality_bad="#a32e43",
+        quality_stale="#8b510a",
+        quality_uncertain="#785e13",
+        alarm_info="#275c85",
+        alarm_warning="#8b510a",
+        alarm_critical="#a32e43",
+        series=(
+            "#00685f", "#925014", "#514e96", "#a33a62",
+            "#23678f", "#56712c", "#735037", "#404f62",
+        ),
+        canvas_bg="#f6fbf7",
+        grid_minor="#e4eee7",
+        grid_major="#c8dcd1",
+        cursor_a="#9b5315",
+        cursor_b="#35548b",
+        wire_ac="#92601c",
+        wire_dc="#207282",
+        wire_signal="#628276",
+        lamp_off="#c3d4ca",
+        node_bg="#ffffff",
+    ),
+    "暖砂": Palette(
+        name="暖砂",
+        bg="#f2ece0",
+        bg_panel="#faf5ea",
+        bg_card="#fffdf6",
+        bg_input="#fffef9",
+        border="#cbbca5",
+        text="#3f332a",
+        text_dim="#695b4c",
+        accent="#954b32",
+        accent_alt="#305e73",
+        accent_hover="#813c29",
+        button_hover="#f2e5d3",
+        button_pressed="#e6d5bf",
+        button_disabled_text="#847563",
+        button_disabled_border="#d7cbb8",
+        danger="#a22f42",
+        danger_hover="#8d2738",
+        header_bg="#eaddc9",
+        input_button_bg="#f0e6d6",
+        input_button_hover="#e3d4bf",
+        table_alt="#f4eddf",
+        table_selection="#ead7bd",
+        scrollbar_handle="#baa588",
+        scrollbar_hover="#9b8467",
+        quality_good="#306740",
+        quality_bad="#ac3040",
+        quality_stale="#915207",
+        quality_uncertain="#795d14",
+        alarm_info="#355f83",
+        alarm_warning="#915207",
+        alarm_critical="#ac3040",
+        series=(
+            "#9e472b", "#246575", "#635289", "#48703e",
+            "#aa3762", "#3b5e97", "#7d5c0d", "#4a5059",
+        ),
+        canvas_bg="#fffcf2",
+        grid_minor="#f0e9da",
+        grid_major="#dfd2bb",
+        cursor_a="#a3521b",
+        cursor_b="#315d89",
+        wire_ac="#925618",
+        wire_dc="#28687a",
+        wire_signal="#877665",
+        lamp_off="#d1c6b5",
+        node_bg="#fffdf7",
+    ),
 }
 
 #: 默认主题名（新装 / 恢复默认都用它）。``Palette()`` 的字段默认值就是这一套。
@@ -694,6 +883,9 @@ QWidget {{
     color: {text};
     font-size: {font_size}px;
 }}
+QLabel[appearanceHint="true"] {{ color: {text_dim}; font-size: 11px; }}
+QLabel#measurementValue {{ font-size: {reading_size}px; font-weight: bold; }}
+QFrame#valueCard QLabel, QFrame#waveCard QLabel {{ background: transparent; }}
 QMainWindow::separator {{ background: {border}; width: 8px; height: 8px; }}
 QMainWindow::separator:hover {{ background: {accent}; }}
 
@@ -886,6 +1078,7 @@ QTableWidget, QTableView {{
     border: 1px solid {border};
     border-radius: 4px;
     selection-background-color: {table_selection};
+    selection-color: {text};
 }}
 QHeaderView::section {{
     background: {header_bg};
@@ -912,6 +1105,7 @@ QTabBar::tab:selected {{ background: {bg_card}; color: {text}; }}
 
 QStatusBar {{ background: {bg_panel}; border-top: 1px solid {border}; color: {text_dim}; }}
 QStatusBar::item {{ border: none; }}
+QStatusBar QLabel {{ background: transparent; color: {text_dim}; padding: 0 10px; }}
 
 QScrollArea {{ border: none; }}
 QSplitter::handle {{ background: {border}; }}
@@ -960,6 +1154,7 @@ def build_stylesheet(appearance: Appearance) -> str:
     return _TEMPLATE.format(
         font_family=appearance.font_family,
         font_size=appearance.font_size,
+        reading_size=appearance.font_size * 2,
         title_size=appearance.font_size + 3,
         # 内边距按密度缩放
         toolbar_pad=appearance.px(6),

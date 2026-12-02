@@ -22,9 +22,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...core.models import Project, point_id
-from .. import theme
-from ..scope_canvas import ScopeCanvas, ScopeChannel
+from ...core.models import point_id
+from ..scope_canvas import ScopeCanvas, ScopeChannel, scope_palette_indices
 from .base import ToolContext, WindowTool, register_tool
 
 #: 刷新频率（毫秒）
@@ -59,7 +58,7 @@ class MiniScopeWindow(QWidget):
         root.addWidget(self.canvas, 1)
 
         self.hint = QLabel("")
-        self.hint.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        self.hint.setProperty("appearanceHint", True)
         root.addWidget(self.hint)
 
         self._timer = QTimer(self)
@@ -132,6 +131,7 @@ class MiniScopeWindow(QWidget):
         self.channel_combo.blockSignals(True)
         self.channel_combo.clear()
         self._channels.clear()
+        self._palette_indices = scope_palette_indices(self.context.project)
         show_all = bool(getattr(self.context.settings, "scope_show_all_points", False))
         entries = (
             [(device, point) for device, point in self.context.project.iter_points()
@@ -147,26 +147,15 @@ class MiniScopeWindow(QWidget):
                 for device, point in self.context.project.iter_points()
                 if device.enabled
             ]
-        for index, (device, point) in enumerate(entries):
-            channel = self._make_channel(device, point, index)
+        for device, point in entries:
+            index = self._palette_indices[point_id(device.name, point.name)]
+            channel = ScopeChannel.from_point(device, point, index)
             self._channels[channel.pid] = channel
             self.channel_combo.addItem(channel.name, channel.pid)
         self.channel_combo.blockSignals(False)
         self.canvas.set_channels(list(self._channels.values()))
         self.canvas.set_timebase(float(self.timebase_combo.currentData()))
         self._refresh_hint()
-
-    def _make_channel(self, device, point, index: int) -> ScopeChannel:
-        return ScopeChannel(
-            pid=point_id(device.name, point.name),
-            name=f"{device.name}.{point.title}",
-            unit=point.unit,
-            color=point.scope_color or theme.series_color(index),
-            visible=bool(point.scope or point.is_array),
-            kind="array" if point.is_array else "scalar",
-            decimals=point.decimals,
-            sample_interval_us=point.sample_interval_us,
-        )
 
     def _refresh_hint(self) -> None:
         visible = [c for c in self._channels.values() if c.visible]
@@ -203,7 +192,8 @@ class MiniScopeWindow(QWidget):
             if found is None:
                 return False
             device, point = found
-            channel = self._make_channel(device, point, len(self._channels))
+            index = self._palette_indices.setdefault(pid, len(self._palette_indices))
+            channel = ScopeChannel.from_point(device, point, index)
             self._channels[pid] = channel
             self.channel_combo.blockSignals(True)
             self.channel_combo.addItem(channel.name, pid)
