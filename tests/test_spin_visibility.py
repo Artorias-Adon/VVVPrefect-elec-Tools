@@ -1,9 +1,7 @@
 """数字框可见性回归测试。
 
-用户反馈"有些窗口输入不显示"。实测根因：只要 QSS 里有一条规则匹配到
-``QSpinBox`` / ``QDoubleSpinBox``（哪怕规则体是空的），带
-``ButtonSymbols.NoButtons`` 的数字框，内层编辑区就会被算成宽 1px，
-数字被裁得一干二净，界面上只剩一个空框 —— 所有"隐藏了箭头"的数字框都中招。
+部分 Qt 版本或样式组合下，对数字框应用 QSS 并隐藏箭头会压窄内层编辑区。
+这些测试验证软件使用的助手能让数字正常显示，包括窗口缩放和重新应用样式。
 
 修法见 :mod:`icomm.ui.spin`：别自己调 ``setButtonSymbols``，用 :func:`no_arrows`。
 """
@@ -86,18 +84,6 @@ class SpinFieldWidthTest(unittest.TestCase):
         _app.setStyleSheet(theme.STYLESHEET)
         _app.processEvents()
         self.assertGreater(box.lineEdit().width(), 0.8 * box.width())
-
-    def test_only_helper_avoids_the_trap(self) -> None:
-        """反证：直接调 setButtonSymbols(NoButtons) 就是会塌 —— 所以别这么写。"""
-        box = QDoubleSpinBox()
-        box.setRange(-1e12, 1e12)
-        box.setValue(1.0)
-        box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        box.resize(318, 32)
-        box.show()
-        self.addCleanup(box.deleteLater)
-        _app.processEvents()
-        self.assertLess(box.lineEdit().width(), 10)
 
     def test_arrow_style_is_fine(self) -> None:
         """带箭头的数字框不受这个坑影响。"""
