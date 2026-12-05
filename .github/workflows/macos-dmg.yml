@@ -14,6 +14,12 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "已有草稿的标签，留空时只保留 Actions 产物"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write  # 需要写 Release 才能上传 dmg
@@ -44,6 +50,19 @@ jobs:
         run: |
           echo "value=$(python -c 'import icomm; print(icomm.__version__)')" >> "$GITHUB_OUTPUT"
 
+      - name: 核对手动发版目标
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' }}
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          VERSION: ${{ steps.version.outputs.value }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$RELEASE_TAG" == "v$VERSION" ]]
+          git fetch --no-tags --depth=1 origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+          git diff --exit-code "$RELEASE_TAG" HEAD -- . ':(top,exclude).github/**'
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')" = true
+
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
@@ -64,11 +83,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           PYTHONIOENCODING: utf-8
-        run: |
-          # 不打 tail：出了问题时得能看到完整清单（tail 会把失败的用例名截掉）
-          python -m unittest discover -s tests -t . 2>&1 | tee /tmp/tests.log
-          echo "---- 汇总 ----"
-          grep -E "^(OK|FAILED)" /tmp/tests.log || true
+        run: python .github/run_tests.py
 
       - name: 打包 .app
         run: pyinstaller --noconfirm --clean VVPhmi.spec
@@ -125,13 +140,14 @@ jobs:
 
       - name: 挂到对应的 Release 上
         # 打 tag 触发时：等本机把 Release 建好（最多等 10 分钟），再上传 dmg。
-        # 手动触发时没有 tag，就只留 artifact。
-        if: startsWith(github.ref, 'refs/tags/')
+        # 手动触发可指定已核对的草稿标签；留空只保留 Actions 产物。
+        if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -e
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG:-$GITHUB_REF_NAME}"
           for i in $(seq 1 40); do
             if gh release view "$TAG" >/dev/null 2>&1; then
               gh release upload "$TAG" "dist/${dmg_name}.dmg" --clobber

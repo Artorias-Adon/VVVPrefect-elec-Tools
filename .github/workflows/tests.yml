@@ -32,25 +32,10 @@ jobs:
         run: python -m compileall -q icomm tests tools main.py
 
       - name: 跑测试
-        shell: pwsh
-        # 解释器退出阶段偶尔会以 0xC0000409 崩溃（测试本身已经跑完并打印 OK），
-        # 所以这里以"输出里有没有 OK 汇总行"为准，而不是只看退出码。
-        # 注意：Out-String 出来的是 \r\n，.NET 多行模式下 $ 不认 \r\n 的行尾，
-        # 得先把 \r 去掉再匹配，否则测试全过也会被判定为失败。
-        run: |
-          $env:QT_QPA_PLATFORM = "offscreen"
-          $env:PYTHONIOENCODING = "utf-8"
-          $output = (python -m unittest discover -s tests -t . 2>&1 | Out-String) -replace "`r", ""
-          Write-Host $output
-          $code = $LASTEXITCODE
-          $summary = ($output -split "`n" | Where-Object { $_ -match '^(OK|FAILED)' }) -join " / "
-          # 有测试按平台跳过时 unittest 打的是 "OK (skipped=3)"，所以 OK 后面还可能有括号
-          if ($output -match '(?m)^OK(\s*\(.*\))?\s*$') {
-            Write-Host "测试通过：$summary（python 退出码 $code）"
-            exit 0
-          }
-          Write-Error "测试未通过：$summary（python 退出码 $code）"
-          exit 1
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONIOENCODING: utf-8
+        run: python .github/run_tests.py
 
       - name: 打包成 exe 并验证产物
         shell: pwsh
