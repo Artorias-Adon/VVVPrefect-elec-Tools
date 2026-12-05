@@ -107,6 +107,8 @@ except ImportError:  # pragma: no cover
     pass
 
 # 观察类
+from .external_scope import ExternalScopeTool  # noqa: F401
+
 try:
     from .mini_scope import MiniScopeTool  # noqa: F401
 except ImportError:  # pragma: no cover

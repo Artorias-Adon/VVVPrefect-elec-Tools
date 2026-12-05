@@ -13,7 +13,7 @@ import os
 import threading
 import time
 
-from PySide6.QtCore import QObject, QPoint, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QPoint, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QDockWidget,
@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QStackedWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -63,7 +64,7 @@ from .dialogs.periodic_panel import PeriodicPanel
 from .dialogs.point_dialog import PointDialog
 from .dialogs.save_as_dialog import SaveAsDialog
 from .dialogs.settings_dialog import SettingsDialog
-from .dialogs.sizing import fit_to_available_screen
+from .dialogs.sizing import fit_to_available_screen, scrollable_page
 from .dialogs.write_limit_dialog import WriteLimitDialog
 from .pages.alarms import AlarmPage
 from .pages.dashboard import DashboardPage
@@ -78,6 +79,7 @@ from .qtboot import prepare_qt
 from .tool_dock import TOOL_PAGE_PREFIX, NavList, install_page_grip
 from .tools.mini_scope import MiniScopeWindow
 from .widgets import ElidedLabel, WaveCard
+from .watch_widgets import PointWatchWindow, WatchFavorites
 
 NAV_ITEMS = ["主页", "运行监视", "示波器", "历史趋势", "报警记录", "通信监视", "设备与点位", "报告生成"]
 
@@ -96,6 +98,20 @@ class _WriteEmitter(QObject):
     """写值结果从工作线程回到界面线程。"""
 
     finished = Signal(str, bool, str)
+
+
+class _PageStack(QStackedWidget):
+    """只让当前页面的最小尺寸决定中央区域是否需要滚动。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.currentChanged.connect(self.updateGeometry)
+
+    def minimumSizeHint(self) -> QSize:
+        page = self.currentWidget()
+        if page is None:
+            return QSize(0, 0)
+        return page.minimumSizeHint().expandedTo(page.minimumSize())
 
 
 class MainWindow(QMainWindow):
@@ -142,6 +158,7 @@ class MainWindow(QMainWindow):
         self._s7_sim = None
         self._dirty = False
         self._point_dialog: PointDialog | None = None
+        self._watch_windows: dict[str, PointWatchWindow] = {}
         #: 全屏状态（F11 / 设置里的「全屏模式」切换）
         self._fullscreen = False
         #: 进全屏前是不是最大化（退出全屏要还原）
@@ -193,6 +210,8 @@ class MainWindow(QMainWindow):
         # 上次开着「按键控制台」就还开着
         if self.settings.keypad_dock_visible:
             self.show_keypad_dock()
+        elif self.settings.watch_dock_visible:
+            self.show_watch_dock()
         # 上次是全屏就还全屏（设置里勾了「全屏模式」也一样）
         if self.settings.fullscreen:
             self.set_fullscreen(True, remember=False)
@@ -231,24 +250,17 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(icon)
 
     def _fit_initial_size(self) -> None:
-        """决定窗口初始大小：能恢复上次的就恢复，否则按屏幕可用区域给个合适的大小。
-
-        以前这里只"别要得太大"，但真正的下限是**布局**算出来的最小宽度 ——
-        工具栏与页面里的长文字曾把最小宽度顶到 2800 像素，小屏上窗口会直接被撑出屏幕
-        （实测用户 1920×1080 屏上窗口比屏幕还宽、右边被切掉）。
-        现在长文字统一换成会省略/折行的 :class:`~icomm.ui.widgets.ElidedLabel`，
-        最小宽度降到 1000 出头，这条路径才真正可控。
-        """
+        """恢复上次的窗口大小，或按当前屏幕的逻辑工作区居中放置。"""
         if self._restore_window_geometry():
             return
         preferred_width, preferred_height = 1440, 900
-        screen = QGuiApplication.primaryScreen()
+        screen = self.screen() or QGuiApplication.primaryScreen()
         if screen is None:
             self.resize(preferred_width, preferred_height)
             return
         available = screen.availableGeometry()
-        width = max(880, min(preferred_width, available.width() - 60))
-        height = max(600, min(preferred_height, available.height() - 60))
+        width = min(preferred_width, max(1, available.width() - 60))
+        height = min(preferred_height, max(1, available.height() - 60))
         self.resize(width, height)
         self.move(
             available.x() + max(0, (available.width() - width) // 2),
@@ -372,14 +384,16 @@ class MainWindow(QMainWindow):
         self.nav.currentRowChanged.connect(self._on_nav)
         layout.addWidget(self.nav)
 
-        self.stack = QStackedWidget()
+        self.stack = _PageStack()
         self._page_widgets: list[QWidget] = []
         self.scope_page = ScopePage(self.project, self.storage)
         self.scope_page.output_path = self.output_path
         self.scope_page.curveStyleChanged.connect(self._on_scope_curve_changed)
         self.scope_page.viewChanged.connect(self._scope_view_changed)
         self._create_pages()
-        layout.addWidget(self.stack, 1)
+        page_scroll = scrollable_page(self.stack)
+        self.stack.currentChanged.connect(lambda _index: page_scroll.ensureVisible(0, 0))
+        layout.addWidget(page_scroll, 1)
 
     def _create_pages(self) -> None:
         """造 9 个页面挂进 stack（主题一变就整页重造，见 :meth:`_recreate_pages`）。
@@ -841,12 +855,13 @@ class MainWindow(QMainWindow):
 
     def _build_statusbar(self) -> None:
         self.status_device = QLabel("设备 0/0 在线")
-        self.status_storage = QLabel("归档 0 条")
+        self.status_storage = ElidedLabel("归档 0 条")
+        self.status_storage.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         self.status_alarms = QPushButton("报警 0")
         self.status_alarms.clicked.connect(lambda: self.nav.setCurrentRow(NAV_ITEMS.index("报警记录")))
         # 这里放的是完整工程路径，很长 —— 用会省略的标签，别让它把窗口顶宽
         self.status_path = ElidedLabel("")
-        self.status_last = QLabel("就绪")
+        self.status_last = ElidedLabel("就绪")
         # 现场对时间用得多：状态栏常驻一个时钟，做试验时不用切窗口看
         self.status_clock = QLabel("")
         self.status_clock.setToolTip("当前时间（右键或工具栏「工具 → 计时器与定时赋值」可以掐表）")
@@ -855,7 +870,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.status_storage)
         bar.addWidget(self.status_alarms)
         bar.addPermanentWidget(self.status_path, 1)
-        bar.addPermanentWidget(self.status_last)
+        bar.addPermanentWidget(self.status_last, 1)
         bar.addPermanentWidget(self.status_clock)
 
     def _style_mode_label(self) -> None:
@@ -1003,6 +1018,13 @@ class MainWindow(QMainWindow):
         self.trend_page.on_tags(values)
         self.device_detail_page.on_tags(values)
         self.overview_page.set_values(values)
+        # 队列中可能还有旧工程的通知，只从当前引擎的点表读取观察值。
+        for pid in self.project.watch_favorites:
+            if pid in values:
+                self.watch_panel.update_value(pid, self._tag_of(pid))
+        for pid, window in self._watch_windows.items():
+            if pid in values:
+                window.update_value(self._tag_of(pid))
 
     def _on_device_state(self, status) -> None:
         self.dashboard_page.on_device_state(status)
@@ -1365,6 +1387,11 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------- 点位操作（双击 / 右键）
 
+    def _open_external_scope(self) -> None:
+        self.scope_page.select_source("external")
+        self.nav.setCurrentRow(NAV_ITEMS.index("示波器"))
+        self.stack.setCurrentWidget(self.scope_page)
+
     def _open_point_in_scope(self, pid: str) -> None:
         """在示波器里显示某个点位。
 
@@ -1495,6 +1522,7 @@ class MainWindow(QMainWindow):
             project_changed=self._on_project_edited,
             reveal_point=self._reveal_point_definition,
             add_to_scope=self._open_point_in_scope,
+            open_external_scope=self._open_external_scope,
             set_write_limit=self.set_point_write_limit,
             set_decimals=self.set_point_decimals,
             title_of=self.point_title,
@@ -1717,7 +1745,7 @@ class MainWindow(QMainWindow):
         现在只留一个开关，面板是主窗口的一部分（可拖动、可拖出去浮动），
         点按键不弹任何模态框。
         """
-        self.keypad_dock = QDockWidget("按键控制台", self)
+        self.keypad_dock = QDockWidget("控制台", self)
         self.keypad_dock.setObjectName("keypadDock")
         self.keypad_dock.setAllowedAreas(
             Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea
@@ -1728,10 +1756,20 @@ class MainWindow(QMainWindow):
             | QDockWidget.DockWidgetFloatable
         )
         self.addDockWidget(Qt.RightDockWidgetArea, self.keypad_dock)
-        self.keypad_dock.visibilityChanged.connect(self._on_keypad_dock_visibility)
+        self.console_tabs = QTabWidget(self.keypad_dock)
+        self.keypad_dock.setWidget(self.console_tabs)
         self._build_keypad_dock()
+        self.watch_panel = WatchFavorites(self.console_tabs)
+        self.console_tabs.addTab(self.watch_panel, "观察收藏栏")
+        self.watch_panel.removeRequested.connect(self._remove_watch_favorite)
+        self.watch_panel.set_project(self.project, self._tag_of)
         self.keypad_dock.hide()
         console_menu.addAction(self.action_control)
+        self.action_watch = console_menu.addAction("观察收藏栏")
+        self.action_watch.setCheckable(True)
+        self.action_watch.toggled.connect(self._set_watch_dock_visible)
+        self.console_tabs.currentChanged.connect(self._sync_console_actions)
+        self.keypad_dock.visibilityChanged.connect(self._sync_console_actions)
 
     def _build_keypad_dock(self) -> None:
         dock = control_panel.KeypadDock(
@@ -1748,24 +1786,29 @@ class MainWindow(QMainWindow):
         dock.keyUsed.connect(self._on_key_used)
         dock.floatRequested.connect(self.show_device_control_panel)
         self.keypad_panel = dock
-        self.keypad_dock.setWidget(dock)
+        self.console_tabs.insertTab(0, dock, "按键控制台")
         dock.refresh_frequent(self._key_usage)
 
     def _rebuild_keypad_dock(self) -> None:
         """换主题 / 换工程后重建面板（内联颜色和旧工程的点位都要换掉）。"""
         if not hasattr(self, "keypad_dock"):
             return
-        old = self.keypad_dock.widget()
-        if old is not None:
-            old.setParent(None)
-            old.deleteLater()
+        active = self.console_tabs.currentIndex()
+        old = self.keypad_panel
+        self.console_tabs.blockSignals(True)
+        self.console_tabs.removeTab(0)
+        old.deleteLater()
         self._build_keypad_dock()
+        self.console_tabs.setCurrentIndex(active)
+        self.console_tabs.blockSignals(False)
 
     def show_keypad_dock(self) -> None:
         """打开右侧「按键控制台」（常用按键按使用次数重排）。"""
         self.keypad_panel.refresh_frequent(self._key_usage)
+        self.console_tabs.setCurrentWidget(self.keypad_panel)
         self.keypad_dock.show()
         self.keypad_dock.raise_()
+        self._sync_console_actions()
 
     def set_keypad_dock_visible(self, visible: bool) -> None:
         """菜单勾选状态的唯一入口（勾上=显示面板，取消=收起）。"""
@@ -1773,20 +1816,71 @@ class MainWindow(QMainWindow):
             self.show_keypad_dock()
         else:
             self.keypad_dock.hide()
-        self.settings.keypad_dock_visible = bool(visible)
+            self._sync_console_actions()
 
     def keypad_dock_visible(self) -> bool:
         # 用 isHidden() 而不是 isVisible()：窗口还没显示（含测试/启动早期）时
         # isVisible() 一定是 False，但"用户是不是开着面板"要看有没有被显式藏起来
-        return bool(hasattr(self, "keypad_dock") and not self.keypad_dock.isHidden())
+        return not self.keypad_dock.isHidden() and self.console_tabs.currentWidget() is self.keypad_panel
 
-    def _on_keypad_dock_visibility(self, visible: bool) -> None:
-        """面板被关掉/打开时同步菜单勾选状态与设置（不触发 toggled 回调）。"""
-        if hasattr(self, "action_control"):
-            self.action_control.blockSignals(True)
-            self.action_control.setChecked(bool(visible))
-            self.action_control.blockSignals(False)
-        self.settings.keypad_dock_visible = bool(visible)
+    def _sync_console_actions(self, *_args) -> None:
+        keypad = self.keypad_dock_visible()
+        watch = not self.keypad_dock.isHidden() and self.console_tabs.currentWidget() is self.watch_panel
+        for action, checked in ((self.action_control, keypad), (self.action_watch, watch)):
+            action.blockSignals(True)
+            action.setChecked(checked)
+            action.blockSignals(False)
+        self.settings.keypad_dock_visible = keypad
+        self.settings.watch_dock_visible = watch
+
+    def _set_watch_dock_visible(self, visible: bool) -> None:
+        if visible:
+            self.show_watch_dock()
+        else:
+            self.keypad_dock.hide()
+            self._sync_console_actions()
+
+    def show_watch_dock(self) -> None:
+        self.console_tabs.setCurrentWidget(self.watch_panel)
+        self.keypad_dock.show()
+        self.keypad_dock.raise_()
+        self._sync_console_actions()
+
+    def _add_watch_favorite(self, pid: str) -> None:
+        if self.project.find_point(pid) is None:
+            return
+        if pid not in self.project.watch_favorites:
+            self.project.watch_favorites.append(pid)
+            self._watch_favorites_changed()
+        self.show_watch_dock()
+
+    def _remove_watch_favorite(self, pid: str) -> None:
+        if pid in self.project.watch_favorites:
+            self.project.watch_favorites.remove(pid)
+            self._watch_favorites_changed()
+
+    def _watch_favorites_changed(self) -> None:
+        self.watch_panel.set_project(self.project, self._tag_of)
+        self._dirty = True
+        self._update_title()
+
+    def _show_point_watch(self, pid: str) -> None:
+        found = self.project.find_point(pid)
+        if found is None:
+            return
+        window = self._watch_windows.get(pid)
+        if window is None:
+            window = PointWatchWindow(pid, self)
+            self._watch_windows[pid] = window
+            window.finished.connect(lambda _result: self._watch_windows.pop(pid, None))
+        window.bind(*found)
+        window.update_value(self._tag_of(pid))
+        window.showNormal()
+        window.raise_()
+
+    def _close_point_watches(self) -> None:
+        for window in list(self._watch_windows.values()):
+            window.close()
 
     def _note_key_used(self, pid: str, kind: str, value) -> None:
         """累计按键使用次数（存进设置，下次启动还按这个排序）。"""
@@ -1877,6 +1971,10 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         scope_action = menu.addAction("添加到示波器")
         scope_action.triggered.connect(lambda: self._open_point_in_scope(pid))
+        float_action = menu.addAction("在悬浮窗中观察")
+        float_action.triggered.connect(lambda: self._show_point_watch(pid))
+        favorite_action = menu.addAction("加入观察收藏栏")
+        favorite_action.triggered.connect(lambda: self._add_watch_favorite(pid))
 
         if point.command_items() or (point.writable and point.bit_labels()):
             keys = menu.addAction("调出按键控制小窗口")
@@ -2074,7 +2172,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self._log_status(f"显示顺序没能保存：{exc}")
             return
-        self._log_status(f"「{group}」顺序已更新（中键拖动）")
+        self._log_status(f"「{self.dashboard_page.group_label(group)}」顺序已更新（中键拖动）")
 
     def _on_dashboard_group_rows(self, rows: list) -> None:
         """记住运行监视里拖出来的分组摆法（一行最多两个并排）。"""
@@ -2084,8 +2182,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self._log_status(f"分组位置没能保存：{exc}")
             return
-        rows_text = "　|　".join("、".join(row) for row in rows if row)
-        self._log_status(f"分组位置已更新：{rows_text}")
+        self._log_status("运行监视分组位置已更新")
 
     def _rebuild_pages(self, *, rebuild_scope: bool = True) -> None:
         """工程对象换掉（或整体改动）后，让各页面重新绑定。"""
@@ -2100,6 +2197,17 @@ class MainWindow(QMainWindow):
         self.alarm_page.set_devices([device.name for device in self.project.devices])
         self.report_page.set_project(self.project)
         self.device_detail_page.set_project(self.project)
+        self.project.watch_favorites[:] = [
+            pid for pid in self.project.watch_favorites if self.project.find_point(pid)
+        ]
+        self.watch_panel.set_project(self.project, self._tag_of)
+        for pid, window in list(self._watch_windows.items()):
+            found = self.project.find_point(pid)
+            if found:
+                window.bind(*found)
+                window.update_value(self._tag_of(pid))
+            else:
+                window.close()
 
     def _on_project_edited(self) -> None:
         self._dirty = True
@@ -2258,6 +2366,7 @@ class MainWindow(QMainWindow):
 
     def _swap_project(self, project: Project, paths: project_store.ProjectPaths) -> None:
         self.stop_engine()
+        self._close_point_watches()
         self.project = project
         self.paths = paths
         self._detach_storage()
@@ -2959,6 +3068,8 @@ class MainWindow(QMainWindow):
                 if answer == QMessageBox.Save:
                     self.save_project()
 
+            self.scope_page.external_scope.shutdown()
+            self._close_point_watches()
             # 浮动控制面板要先关掉：Qt.Tool 窗口会让进程一直不退出
             control_panel.close_all()
             # 电能账本先存一次：退出前最后一秒的电量不该丢

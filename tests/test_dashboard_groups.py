@@ -18,11 +18,15 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QMimeData, QPoint, Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QGroupBox  # noqa: E402
+from PySide6.QtGui import QContextMenuEvent  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import QApplication, QGroupBox, QPushButton  # noqa: E402
 
 from icomm.core import project as project_io  # noqa: E402
 from icomm.core import project_store, settings as app_settings  # noqa: E402
+from icomm.core.models import DeviceDef, PointDef, Project  # noqa: E402
 from icomm.core.settings import AppSettings  # noqa: E402
+from icomm.core.tags import TagValue  # noqa: E402
 from icomm.ui.main_window import MainWindow  # noqa: E402
 from icomm.ui.pages.dashboard import (  # noqa: E402
     COLUMNS,
@@ -184,6 +188,109 @@ class GroupDragTest(unittest.TestCase):
         self.assertIsInstance(found, QGroupBox)
 
 
+class DeviceSectionsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        def device(name: str, enabled: bool = True) -> DeviceDef:
+            return DeviceDef(name, enabled=enabled, points=[
+                PointDef("start", label="启停", group="仿真与启停", writable=True, decimals=0),
+                PointDef("mode", label="运行方式", group="仿真与启停"),
+                PointDef("reset", group="仿真与启停", display="none"),
+                PointDef("dc", label="直流母线", group="实时值", display="gauge"),
+            ])
+
+        self.project = Project(devices=[device("PCS-1"), device("PCS-2"), device("停用", False)])
+
+    def _page(self, **kwargs) -> DashboardPage:
+        page = DashboardPage(self.project, **kwargs)
+        page.resize(1200, 780)
+        page.show()
+        self.addCleanup(page.deleteLater)
+        return page
+
+    def test_same_group_name_has_separate_cards_and_headings(self) -> None:
+        page = self._page()
+        first, second = (page.group_of(f"{device}.start") for device in ("PCS-1", "PCS-2"))
+        self.assertNotEqual(first, second)
+        self.assertEqual(page._groups[first].title(), page._groups[second].title())
+        self.assertEqual([label.text() for label in page._device_headings.values()], ["PCS-1", "PCS-2"])
+        self.assertLess(page._groups[first].y(), page._device_headings["PCS-2"].y())
+        self.assertLess(page._device_headings["PCS-2"].y(), page._groups[second].y())
+        self.assertEqual(page.group_order(first), ["PCS-1.start", "PCS-1.mode"])
+        self.assertEqual(page.group_order(second), ["PCS-2.start", "PCS-2.mode"])
+        self.assertNotIn("PCS-1.reset", page._items)
+        self.assertNotIn("停用.start", page._items)
+        self.assertFalse(page.move_group(first, second, "left"))
+        self.assertFalse(page.move_pid("PCS-1.start", "PCS-2.start"))
+
+    def test_live_values_and_card_order_stay_with_their_device(self) -> None:
+        page = self._page()
+        left = page._items["PCS-1.start"]
+        right = page._items["PCS-2.start"]
+        page.on_tags({
+            "PCS-1.start": TagValue(pid="PCS-1.start", value=11, quality="good"),
+            "PCS-2.start": TagValue(pid="PCS-2.start", value=22, quality="good"),
+        })
+        self.assertTrue(page.move_pid("PCS-2.mode", "PCS-2.start"))
+        self.assertTrue(left.isVisible())
+        self.assertTrue(right.isVisible())
+        self.assertEqual((left.value_label.text(), right.value_label.text()), ("11", "22"))
+        self.assertEqual(page.group_order(page.group_of("PCS-2.start")), ["PCS-2.mode", "PCS-2.start"])
+        self.assertEqual(page.group_order(page.group_of("PCS-1.start")), ["PCS-1.start", "PCS-1.mode"])
+
+    def test_write_and_context_use_each_cards_device_and_point_id(self) -> None:
+        page = self._page()
+        writes, menus = [], []
+        page.writeRequested.connect(lambda pid, value: writes.append((pid, value)))
+        page.contextRequested.connect(lambda pid, _pos: menus.append(pid))
+        for device, value in (("PCS-1", 1), ("PCS-2", 2)):
+            card = page._items[f"{device}.start"]
+            button = next(btn for btn in card.findChildren(QPushButton) if btn.text() == "写入")
+            card.write_box.setValue(value)
+            QTest.mouseClick(button, Qt.LeftButton)
+            pos = card.rect().center()
+            _app.sendEvent(card, QContextMenuEvent(QContextMenuEvent.Mouse, pos, card.mapToGlobal(pos)))
+        self.assertEqual(writes, [("PCS-1.start", 1), ("PCS-2.start", 2)])
+        self.assertEqual(menus, ["PCS-1.start", "PCS-2.start"])
+
+    def test_legacy_rows_and_order_are_restored_per_device(self) -> None:
+        order = {"仿真与启停": ["PCS-2.mode", "PCS-1.mode", "PCS-1.start", "PCS-2.start"]}
+        page = self._page(order=order, group_rows=[["实时值", "仿真与启停"]])
+        first, second = (page.group_of(f"{device}.start") for device in ("PCS-1", "PCS-2"))
+        first_gauge, second_gauge = (page.group_of(f"{device}.dc") for device in ("PCS-1", "PCS-2"))
+        self.assertEqual(page.group_rows(), [[first_gauge, first], [second_gauge, second]])
+        self.assertEqual(page.group_order(first), ["PCS-1.mode", "PCS-1.start"])
+        self.assertEqual(page.group_order(second), ["PCS-2.mode", "PCS-2.start"])
+        layouts = []
+        page.groupLayoutChanged.connect(layouts.append)
+        self.assertTrue(page.move_group(second, second_gauge, "above"))
+        self.assertTrue(page.move_pid("PCS-2.start", "PCS-2.mode"))
+        settings = AppSettings.from_dict({"display_order": order, "display_group_rows": layouts[0]})
+        restored = self._page(order=settings.display_order, group_rows=settings.display_group_rows)
+        self.assertEqual(restored.group_rows(), [[first_gauge, first], [second], [second_gauge]])
+        self.assertEqual(restored.group_order(first), ["PCS-1.mode", "PCS-1.start"])
+        self.assertEqual(restored.group_order(second), ["PCS-2.start", "PCS-2.mode"])
+
+    def test_rebuild_preserves_single_device_layout_and_recovers_a_reenabled_device(self) -> None:
+        page = self._page(order={"仿真与启停": ["PCS-2.start", "PCS-2.reset", "PCS-2.mode"]})
+        first = page.group_of("PCS-1.start")
+        second = page.group_of("PCS-2.start")
+        second_gauge = page.group_of("PCS-2.dc")
+        self.assertTrue(page.move_group(second, second_gauge, "right"))
+        self.assertTrue(page.move_pid("PCS-2.mode", "PCS-2.start"))
+        self.project.devices[0].points[2].display = "card"
+        self.project.devices[1].enabled = False
+        page.rebuild(self.project)
+        self.assertFalse(page._device_headings)
+        self.assertEqual(page.group_of("PCS-1.start"), first)
+        self.assertEqual(page._group_columns[first], COLUMNS)
+        self.assertIn("PCS-1.reset", page._items)
+        self.project.devices[1].enabled = True
+        self.project.devices[1].points[2].display = "card"
+        page.rebuild(self.project)
+        self.assertIn([second_gauge, second], page.group_rows())
+        self.assertEqual(page.group_order(second), ["PCS-2.mode", "PCS-2.reset", "PCS-2.start"])
+
+
 class GroupRowsPersistenceTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -246,6 +353,10 @@ class GroupRowsPersistenceTest(unittest.TestCase):
         self.assertEqual(rows[2], ["x", "y"])
         self.assertEqual(rows[3], ["ok"])
         self.assertEqual(AppSettings.from_dict({"display_group_rows": "x"}).display_group_rows, [])
+
+    def test_settings_can_restore_more_than_forty_device_groups(self) -> None:
+        rows = [[f"device-{number}"] for number in range(45)]
+        self.assertEqual(AppSettings.from_dict({"display_group_rows": rows}).display_group_rows, rows)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ import bisect
 import math
 import time
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -32,8 +33,8 @@ from . import theme
 DIV_X = 10
 DIV_Y = 8
 MAX_ROLLING_SAMPLES = 4096
-WaveFrame = tuple[float, float, list[float]]  # 接收时间、采样间隔（秒）、样本
-WaveSegment = tuple[float, float, list[float], int, int]  # 首点时间、间隔、样本、可见索引范围
+WaveFrame = tuple[float, float, Sequence[float]]  # 接收时间、采样间隔（秒）、样本
+WaveSegment = tuple[float, float, Sequence[float], int, int]  # 首点时间、间隔、样本、可见索引范围
 RollingStats = tuple[list[WaveSegment], int, float, float]
 
 TRIGGER_MODES = ("auto", "normal", "single")
@@ -82,16 +83,25 @@ def scope_palette_indices(project: Project) -> dict[str, int]:
     return indices
 
 
-def format_seconds(value: float) -> str:
-    """把秒格式化成好看的时间刻度（µs / ms / s）。"""
+def format_seconds(value: float, resolution: float | None = None) -> str:
+    """按量级显示时间。外接示波器可用采样间隔保留有效位。"""
     magnitude = abs(value)
+    if resolution is not None and resolution > 0:
+        magnitude = max(magnitude, resolution)
+        for scale, unit in ((1, "s"), (1e-3, "ms"), (1e-6, "µs"), (1e-9, "ns"), (1e-12, "ps")):
+            if magnitude >= scale or unit == "ps":
+                digits = min(15, max(0, math.ceil(-math.log10(resolution / scale)) + 1))
+                number = f"{value / scale:.{digits}f}"
+                if digits:
+                    number = number.rstrip("0").rstrip(".")
+                return ("0" if number == "-0" else number) + unit
     if magnitude < 1e-3:
         return f"{value * 1e6:.1f}µs"
     if magnitude < 1.0:
         return f"{value * 1e3:.3f}ms"
     return f"{value:.3f}s"
 
-def _wave_indices(values: list[float], first: int, last: int, pixels: float) -> range | list[int]:
+def _wave_indices(values: Sequence[float], first: int, last: int, pixels: float) -> range | list[int]:
     """密集波形每列最多画两点，保留桶内极值和原始顺序。"""
     columns = max(1, int(pixels))
     count = last - first + 1
@@ -128,7 +138,7 @@ class ScopeChannel:
     #: array 模式下相邻采样点间隔（微秒），0 表示未知，按点序号显示
     sample_interval_us: int = 0
     #: 最近一次数据
-    values: list[float] = field(default_factory=list)
+    values: Sequence[float] = field(default_factory=list)
     samples: list[tuple[float, float]] = field(default_factory=list)  # scalar: (ts, value)
     max_samples: int = 6000
     last_value: float | None = None
@@ -143,6 +153,16 @@ class ScopeChannel:
     parent_pid: str = ""
     digital: bool = False
     received_ts: float = 0.0
+    # 外接仪器提供采样间隔和相对于触发点的首点时间，均以秒为单位。
+    sample_interval_s: float | None = None
+    start_time_s: float | None = None
+    extrema: tuple[float, float] | None = None
+
+    @property
+    def interval_seconds(self) -> float:
+        if self.sample_interval_s is not None:
+            return self.sample_interval_s
+        return (self.sample_interval_us or 0) / 1e6
 
     @classmethod
     def from_point(cls, device: DeviceDef, point: PointDef, index: int) -> "ScopeChannel":
@@ -168,12 +188,12 @@ class ScopeChannel:
         return curve_pen(self.color, self.line_width or default_width, self.line_style)
 
     def buffer_wave(self, ts: float) -> None:
-        if not self.values or not self.sample_interval_us or (self.frames and ts <= self.frames[-1][0]):
+        if not self.values or not self.interval_seconds or (self.frames and ts <= self.frames[-1][0]):
             return
         values = self.values
         if len(values) > MAX_ROLLING_SAMPLES:
             values = values[-MAX_ROLLING_SAMPLES:]
-        self.frames.append((ts, self.sample_interval_us / 1e6, values))
+        self.frames.append((ts, self.interval_seconds, values))
         self.buffered_samples += len(values)
         while self.buffered_samples > MAX_ROLLING_SAMPLES:
             self.buffered_samples -= len(self.frames.popleft()[2])
@@ -192,6 +212,7 @@ class ScopeCanvas(QWidget):
 
     cursorMoved = Signal(float, float)  # (cursor_a_x, cursor_b_x) 归一化 0..1
     timebaseChanged = Signal(float)  # 当前"秒/格"（滚轮缩放后同步回下拉）
+    windowPanned = Signal()
     channelMoved = Signal(str, float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -210,6 +231,7 @@ class ScopeCanvas(QWidget):
         self.cursor_a = 0.25
         self.cursor_b = 0.75
         self.show_cursors = True
+        self.empty_message = "请在左侧勾选要显示的通道"
         self.rolling = False
         #: 录波模式的横向平移：窗口里第一个采样点的序号（"归位"时清零）
         self.pan_samples = 0
@@ -220,6 +242,7 @@ class ScopeCanvas(QWidget):
         self._drag_channel = None
         self._geometry = {}
         self._decimated = False
+        self._external_indices = None
         self.setMinimumHeight(240)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
@@ -229,6 +252,7 @@ class ScopeCanvas(QWidget):
 
     def set_channels(self, channels: list[ScopeChannel]) -> None:
         self.channels = channels
+        self._external_indices = None
         if channels and not self.trigger_pid:
             self.trigger_pid = channels[0].pid
         self.update()
@@ -236,6 +260,7 @@ class ScopeCanvas(QWidget):
     def clear_channels(self) -> None:
         """清空通道（工程切换时用，避免残留上一个工程的曲线）。"""
         self.channels = []
+        self._external_indices = None
         self.trigger_pid = ""
         self.update()
 
@@ -303,14 +328,17 @@ class ScopeCanvas(QWidget):
         for channel in self.channels:
             channel.values = []
             channel.samples = []
+            channel.extrema = None
             channel.clear_frames()
+        self._external_indices = None
         self.update()
 
     # -------------------------------------------------- 参数
 
     def set_timebase(self, sec_per_div: float) -> None:
-        # 下限放到 1ns：录波放大到"每格 1 个采样点"时不能卡在 1ms
-        self.sec_per_div = max(1e-9, sec_per_div)
+        channel = next((c for c in self.visible_channels() if c.sample_interval_s is not None), None)
+        minimum = channel.interval_seconds if channel and channel.interval_seconds > 0 else 1e-9
+        self.sec_per_div = max(minimum, sec_per_div)
         self.timebaseChanged.emit(self.sec_per_div)
         self.update()
 
@@ -468,7 +496,7 @@ class ScopeCanvas(QWidget):
         if self.trigger_mode in ("normal", "single") and count > 1:
             offset = self._trigger_index(channel.values, self.trigger_level, self.trigger_edge)
             count = max(1, count - offset)
-        return count, (channel.sample_interval_us or 0) / 1e6
+        return count, channel.interval_seconds
 
     def array_sample_count(self) -> int:
         """当前可见波形点位的点数（没有波形点位时 0）。"""
@@ -480,8 +508,8 @@ class ScopeCanvas(QWidget):
     def array_span_seconds(self) -> float:
         """当前可见波形整段的时长（秒）；不知道采样间隔时 0。"""
         for channel in self.visible_channels():
-            if channel.is_array and channel.values and channel.sample_interval_us:
-                return max(1, len(channel.values) - 1) * channel.sample_interval_us / 1e6
+            if channel.is_array and channel.values and channel.interval_seconds:
+                return max(1, len(channel.values) - 1) * channel.interval_seconds
         return 0.0
 
     def array_full_timebase(self) -> float:
@@ -500,7 +528,7 @@ class ScopeCanvas(QWidget):
             self.pan_samples = 0
             self.update()
             return
-        dt = (channel.sample_interval_us or 0) / 1e6
+        dt = channel.interval_seconds
         first, _last, _window = self._array_view(len(channel.values), dt)
         self.pan_samples = first
         self.update()
@@ -510,15 +538,22 @@ class ScopeCanvas(QWidget):
         if self.rolling:
             return
         channel = next((c for c in self.visible_channels() if c.is_array), None)
-        if channel is None or not channel.sample_interval_us:
+        if channel is None or not channel.interval_seconds:
             return
         plot = self._plot_rect(self._margins())
-        dt = channel.sample_interval_us / 1e6
+        dt = channel.interval_seconds
         _first, _last, window = self._array_view(len(channel.values), dt)
         if plot.width() <= 1 or dt <= 0 or window <= 0:
             return
         self.pan_samples += -dx * window / plot.width() / dt
         self.clamp_pan()
+        self.windowPanned.emit()
+
+    def array_time_at(self, channel: ScopeChannel, ratio: float) -> float:
+        """返回当前视窗内的光标时间，外接通道以仪器触发点为零。"""
+        dt = channel.interval_seconds
+        first, _last, window = self._array_view(len(channel.values), dt)
+        return (channel.start_time_s or 0.0) + first * dt + ratio * window
 
     # -------------------------------------------------- 绘制
 
@@ -601,7 +636,7 @@ class ScopeCanvas(QWidget):
             font = QFont()
             font.setPointSize(10)
             painter.setFont(font)
-            painter.drawText(plot, Qt.AlignCenter, "请在左侧勾选要显示的通道")
+            painter.drawText(plot, Qt.AlignCenter, self.empty_message)
 
         if self.show_cursors:
             self._draw_cursors(painter, plot, visible)
@@ -660,8 +695,14 @@ class ScopeCanvas(QWidget):
         if self.y_min is not None and self.y_max is not None and self.y_max > self.y_min:
             return self.y_min, self.y_max
         if extrema is None:
-            series = (c.values if c.is_array else [v for _t, v in c.samples] for c in visible)
-            extrema = [(min(data), max(data)) for data in series if data]
+            extrema = []
+            for channel in visible:
+                if channel.extrema is not None:
+                    extrema.append(channel.extrema)
+                    continue
+                values = channel.values if channel.is_array else [v for _t, v in channel.samples]
+                if values:
+                    extrema.append((min(values), max(values)))
         if not extrema:
             return -1.0, 1.0
         low = min(pair[0] for pair in extrema)
@@ -728,10 +769,14 @@ class ScopeCanvas(QWidget):
         elif self.mode == "array":
             count, dt = self._array_meta(visible)
             first, last, window = self._array_view(count, dt)
+            external = next((c for c in visible if c.is_array and c.start_time_s is not None), None)
             for index in range(DIV_X + 1):
                 x = plot.left() + plot.width() * index / DIV_X
                 painter.setPen(QPen(QColor(theme.TEXT_DIM)))
-                if dt > 0 and window > 0:
+                if external is not None and count:
+                    position = self.array_time_at(external, index / DIV_X)
+                    text = format_seconds(position, min(dt, window / DIV_X) if window else dt)
+                elif dt > 0 and window > 0:
                     # 刻度跟着缩放窗口走，放大后才知道自己是几微秒
                     text = format_seconds(first * dt + window * index / DIV_X)
                 elif count:
@@ -739,6 +784,13 @@ class ScopeCanvas(QWidget):
                 else:
                     text = "-"
                 painter.drawText(QRectF(x - 34, plot.bottom() + 4, 68, 16), Qt.AlignCenter, text)
+            if external is not None and window > 0:
+                zero = -self.array_time_at(external, 0.0) / window
+                if 0 <= zero <= 1:
+                    x = plot.left() + plot.width() * zero
+                    painter.setPen(QPen(QColor(theme.TEXT_DIM), 1, Qt.DotLine))
+                    painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
+                    painter.drawText(QPointF(x + 3, plot.bottom() - 5), "触发")
         else:
             start, end = self._x_window()
             for index in range(DIV_X + 1):
@@ -797,7 +849,13 @@ class ScopeCanvas(QWidget):
 
         for channel in visible:
             values = channel.values
-            if len(values) < 2:
+            if not values:
+                continue
+            if len(values) == 1:
+                if channel.start_time_s is not None:
+                    y = plot.bottom() - plot.height() * (values[0] - low) / span
+                    painter.setPen(channel.pen())
+                    painter.drawEllipse(QPointF(plot.left(), y), 2.4, 2.4)
                 continue
             triggered = self.trigger_mode in ("normal", "single")
             if triggered:
@@ -805,7 +863,7 @@ class ScopeCanvas(QWidget):
                 values = values[start:]
                 if len(values) < 2:
                     continue
-            dt = (channel.sample_interval_us or 0) / 1e6
+            dt = channel.interval_seconds
             first, last, window = self._array_view(len(values), dt)
             if window > 0:
                 t0 = first * dt
@@ -817,7 +875,14 @@ class ScopeCanvas(QWidget):
                 step = 1.0
                 scale = float(max(1, last - first))
             spacing = plot.width() * step / scale
-            indices = _wave_indices(values, first, last, (last - first) * spacing)
+            pixels = (last - first) * spacing
+            key = (id(values), first, last, int(pixels))
+            if channel.start_time_s is not None and self._external_indices and self._external_indices[0] == key:
+                indices = self._external_indices[1]
+            else:
+                indices = _wave_indices(values, first, last, pixels)
+                if channel.start_time_s is not None:
+                    self._external_indices = (key, indices)
             self._decimated |= isinstance(indices, list)
             points = [
                 QPointF(
@@ -879,22 +944,7 @@ class ScopeCanvas(QWidget):
                     return values[round(position)]
             return None
         if channel.is_array:
-            if not channel.values:
-                return None
-            values = channel.values
-            offset = 0
-            if self.trigger_mode in ("normal", "single") and len(values) > 1:
-                offset = self._trigger_offset(channel)
-            dt = (channel.sample_interval_us or 0) / 1e6
-            first, last, window = self._array_view(max(1, len(values) - offset), dt)
-            if window > 0 and dt > 0:
-                index = offset + int(round((first * dt + window * ratio - channel.view.time_offset_s) / dt))
-            elif offset or first:
-                index = offset + int(round(first + (last - first) * ratio))
-            else:
-                index = int(round(ratio * (len(values) - 1)))
-            index = min(max(index, 0), len(values) - 1)
-            return values[index]
+            return channel.values[self.array_sample_index(channel, ratio)] if channel.values else None
         if not channel.samples:
             return None
         start, end = self._x_window()
@@ -907,12 +957,29 @@ class ScopeCanvas(QWidget):
         position = min(max(position, 0), len(channel.samples) - 1)
         return channel.samples[position][1]
 
+    def array_sample_index(self, channel: ScopeChannel, ratio: float) -> int:
+        """返回录波视窗内最靠近光标位置的采样点索引。"""
+        count = len(channel.values)
+        offset = 0
+        if self.trigger_mode in ("normal", "single") and count > 1:
+            offset = self._trigger_offset(channel)
+        dt = channel.interval_seconds
+        first, last, window = self._array_view(max(1, count - offset), dt)
+        if window > 0 and dt > 0:
+            index = offset + int(round((first * dt + window * ratio - channel.view.time_offset_s) / dt))
+        elif offset or first:
+            index = offset + int(round(first + (last - first) * ratio))
+        else:
+            index = int(round(ratio * (count - 1)))
+        return min(max(index, 0), max(0, count - 1))
+
     def _trigger_offset(self, channel: ScopeChannel) -> int:
         source = self.channel(self.trigger_pid)
         if source is None or not source.values:
             source = channel
         index = self._trigger_index(source.values, self.trigger_level, self.trigger_edge)
-        per_frame = self.sec_per_div * DIV_X * 1e6 / channel.sample_interval_us if channel.sample_interval_us else len(channel.values)
+        dt = channel.interval_seconds
+        per_frame = self.sec_per_div * DIV_X / dt if dt else len(channel.values)
         return max(0, min(len(channel.values) - 1, index - int(per_frame * self.trigger_position)))
 
     def cursor_readings(self, channel: ScopeChannel) -> str:
@@ -953,14 +1020,14 @@ class ScopeCanvas(QWidget):
 
         # Δt / ΔV 读数
         channel = visible[0] if visible else None
-        if channel is None:
+        if channel is None or channel.start_time_s is not None:
             return
         delta_ratio = abs(self.cursor_b - self.cursor_a)
         if self.rolling:
             delta_text = f"Δt ≈ {format_seconds(delta_ratio * self.seg_per_div_total())}"
         elif channel.is_array and channel.values:
             count = len(channel.values)
-            dt = (channel.sample_interval_us or 0) / 1e6
+            dt = channel.interval_seconds
             _first, _last, window = self._array_view(count, dt)
             if dt > 0 and window > 0:
                 # 按当前缩放窗口算，放大以后量沿才准
@@ -1023,7 +1090,9 @@ class ScopeCanvas(QWidget):
             text = "帧间按接收时间估算"
         elif self.mode == "array":
             channel = visible[0] if visible else None
-            if channel and channel.sample_interval_us:
+            if channel and channel.sample_interval_s is not None:
+                text = f"采样间隔 {format_seconds(channel.sample_interval_s, channel.sample_interval_s)} / 点"
+            elif channel and channel.sample_interval_us:
                 text = f"采样间隔 {channel.sample_interval_us}us / 点"
             else:
                 text = "按点序号显示（未配置采样间隔）"

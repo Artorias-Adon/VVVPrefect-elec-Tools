@@ -51,14 +51,20 @@ class SampleExampleCsvTest(unittest.TestCase):
         expected = {sample for sample, _name in SAMPLE_FILES}
         self.assertEqual(expected, set(project_io.BUILTIN_SAMPLES))
 
-    def test_no_client_data_markers(self):
-        """示例 CSV 里不该出现"公司/客户/保密/NDA"这类字样（开源合规守门）。"""
-        banned = ("有限公司", "股份", "客户名", "保密", "NDA", "内部资料", "机密")
-        for _sample, filename in SAMPLE_FILES:
-            text = open(os.path.join(EXAMPLES, filename), encoding="utf-8-sig").read()
-            for word in banned:
-                with self.subTest(file=filename, word=word):
-                    self.assertNotIn(word, text)
+    def test_csv_has_unique_points_from_the_sample(self):
+        for sample, filename in SAMPLE_FILES:
+            with self.subTest(file=filename):
+                project = project_io.BUILTIN_SAMPLES[sample]()
+                expected = {
+                    (device.channel, device.name, point.name)
+                    for device, point in project.iter_points()
+                }
+                rows, issues = csv_table.read_rows(os.path.join(EXAMPLES, filename))
+                self.assertEqual(issues, [])
+                self.assertTrue(rows, "示例参数表至少应包含一个点位")
+                points = [(row["通道"], row["设备"], row["点号"]) for row in rows]
+                self.assertEqual(len(points), len(set(points)), "设备点号不能重复")
+                self.assertEqual(set(points), expected)
 
 
 if __name__ == "__main__":

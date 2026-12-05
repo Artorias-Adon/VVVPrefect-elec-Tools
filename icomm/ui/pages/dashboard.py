@@ -1,6 +1,6 @@
 """运行监视画面。
 
-「变量配置即出画面」：仪表盘完全由工程里点位的 display 字段生成，
+「变量配置即出画面」：仪表盘按设备和功能分组，由工程里点位的 display 字段生成，
 不需要单独设计画面文件。
     display = none   不出现在画面
     display = card   数值卡片（可写点位自带写入框）
@@ -9,6 +9,8 @@
 """
 
 from __future__ import annotations
+
+import json
 
 from PySide6.QtCore import QEvent, QMimeData, QObject, QPoint, Qt, Signal
 from PySide6.QtGui import QDrag
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ...core.models import PointDef, point_id
 from .. import theme
 from ..scope_canvas import scope_palette_indices
 from ..widgets import GaugeWidget, LampWidget, StatusBadge, ValueCard, WaveCard
@@ -30,8 +33,13 @@ from ..widgets import GaugeWidget, LampWidget, StatusBadge, ValueCard, WaveCard
 COLUMNS = 4
 #: 一行最多并排放几个分组
 MAX_GROUPS_PER_ROW = 2
-#: 拖动分组时携带的数据类型（内容是分组名）
+#: 拖动分组时携带的数据类型（内容是设备分组键）
 GROUP_MIME = "application/x-vvphmi-group"
+
+
+def _group_key(device_name: str, group_name: str) -> str:
+    """给同名组分别保存布局，沿用旧设置的字符串格式。"""
+    return "device-group:" + json.dumps([device_name, group_name], ensure_ascii=False)
 
 
 class _GroupBoard(QWidget):
@@ -114,7 +122,7 @@ class _GroupBoard(QWidget):
             return
         pos = event.position().toPoint()
         target = self.group_box_at(pos)
-        if target is None or target is self.page._groups.get(name):
+        if target is None or not self.page._can_move_group(name, self.page._group_name_of(target)):
             self._clear_highlight()
             event.ignore()
             return
@@ -131,11 +139,13 @@ class _GroupBoard(QWidget):
         target = self.group_box_at(pos)
         zone = self.zone_for(target, pos) if target is not None else ""
         self._clear_highlight()
-        if not name or target is None:
+        if target is None:
             event.ignore()
             return
-        event.acceptProposedAction()
-        self.page.move_group(name, self.page._group_name_of(target), zone)
+        if self.page.move_group(name, self.page._group_name_of(target), zone):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
 
 class _GroupDragFilter(QObject):
@@ -182,7 +192,7 @@ class _GroupDragFilter(QObject):
 
 
 class DashboardPage(QWidget):
-    """固定布局仪表盘（按分组自动排布）。"""
+    """按设备和功能分组排布的运行监视。"""
 
     writeRequested = Signal(str, object)
     #: 双击波形卡片 -> 希望到示波器里看这段波形
@@ -191,9 +201,9 @@ class DashboardPage(QWidget):
     editRequested = Signal(str)
     #: 在点位控件上右键 -> 弹出操作菜单
     contextRequested = Signal(str, object)
-    #: 中键拖动调整顺序（分组名, 新的点号顺序）
+    #: 中键拖动调整顺序（设备分组键, 新的点号顺序）
     orderChanged = Signal(str, list)
-    #: 分组整体位置变了（新的「行 -> 分组名」列表，一行最多并排两个）
+    #: 分组整体位置变了（新的「行 -> 设备分组键」列表，一行最多并排两个）
     groupLayoutChanged = Signal(list)
 
     def __init__(self, project, order: dict | None = None,
@@ -203,15 +213,17 @@ class DashboardPage(QWidget):
         self.project = project
         self._items: dict[str, QWidget] = {}
         self._badges: dict[str, StatusBadge] = {}
-        #: 分组名 -> 点号顺序（用户用中键拖出来的，存在软件设置里）
+        #: 设备分组键 -> 点号顺序（软件设置也兼容只含分组名的旧键）
         self._order: dict[str, list[str]] = order if order is not None else {}
-        #: 分组整体怎么摆：[[分组名, ...], ...]，一行最多两个（并排）
-        self._group_rows: list[list[str]] = [
+        self._saved_group_rows: list[list[str]] = [
             [str(name) for name in row] for row in (group_rows or []) if row
         ]
+        self._group_rows: list[list[str]] = []
         #: 每个分组当前的显示顺序（拖动时直接改这个再重排）
         self._group_entries: dict[str, list[str]] = {}
         self._groups: dict[str, QGroupBox] = {}
+        self._group_devices: dict[str, str] = {}
+        self._device_headings: dict[str, QLabel] = {}
         #: 每个分组内部用几列（独占一行 4 列，并排时减半）
         self._group_columns: dict[str, int] = {}
         self._drag_pid: str | None = None
@@ -243,6 +255,7 @@ class DashboardPage(QWidget):
         self.container_layout.setVerticalSpacing(12)
         self.container_layout.setColumnStretch(0, 1)
         self.container_layout.setColumnStretch(1, 1)
+        self._stretch_row = 0
         self.scroll.setWidget(self.container)
         outer.addWidget(self.scroll, 1)
 
@@ -255,16 +268,22 @@ class DashboardPage(QWidget):
         self._palette_indices = scope_palette_indices(project)
         self._items.clear()
         self._badges.clear()
+        self._group_rows.clear()
         self._group_entries.clear()
         self._groups.clear()
+        self._group_devices.clear()
+        self._device_headings.clear()
         self._group_columns.clear()
         self._drag_pid = None
 
+        self.container._clear_highlight()
         while self.container_layout.count():
             item = self.container_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
+        self.container_layout.setRowStretch(self._stretch_row, 0)
         while self.status_layout.count():
             item = self.status_layout.takeAt(0)
             widget = item.widget()
@@ -277,41 +296,53 @@ class DashboardPage(QWidget):
             self.status_layout.addWidget(badge)
         self.status_layout.addStretch(1)
 
-        groups: dict[str, list] = {}
+        groups: dict[str, dict[str, list[tuple[str, PointDef]]]] = {}
         for device, point in project.display_points():
-            groups.setdefault(point.group or "默认", []).append((device, point))
+            device_groups = groups.setdefault(device.name, {})
+            device_groups.setdefault(point.group or "默认", []).append(
+                (point_id(device.name, point.name), point)
+            )
 
         if not groups:
-            hint = QLabel("当前工程没有任何点位的 display 字段被设为 card / gauge / lamp，\n"
-                          "请到「设备与点位」页面配置后重新生成画面。")
+            hint = QLabel("当前工程没有可显示的点位。请到「设备与点位」启用设备并配置点位显示。")
             hint.setAlignment(Qt.AlignCenter)
             hint.setStyleSheet(f"color: {theme.TEXT_DIM}; padding: 40px;")
             self.container_layout.addWidget(hint, 0, 0, 1, MAX_GROUPS_PER_ROW)
-            self._group_rows = []
             return
 
-        for group_name, entries in groups.items():
-            self._build_group(group_name, entries)
-        self._normalize_group_rows(list(groups))
+        for device, device_groups in groups.items():
+            if len(groups) > 1:
+                heading = QLabel(self.container)
+                heading.setTextFormat(Qt.PlainText)
+                heading.setText(device)
+                heading.setStyleSheet(
+                    f"color: {theme.TEXT}; background: {theme.BG_PANEL}; font-weight: bold;"
+                    f"border-left: 3px solid {theme.ACCENT}; padding: 6px 10px;"
+                )
+                self._device_headings[device] = heading
+            keys = {name: _group_key(device, name) for name in device_groups}
+            for name, entries in device_groups.items():
+                key = keys[name]
+                self._group_devices[key] = device
+                self._build_group(key, name, entries)
+            self._group_rows.extend(self._normalize_group_rows(keys))
         self._apply_group_rows()
 
-    def _build_group(self, name: str, entries: list) -> QGroupBox:
-        box = QGroupBox(name)
+    def _build_group(self, key: str, name: str, entries: list[tuple[str, PointDef]]) -> None:
+        box = QGroupBox(name, self.container)
         box.setToolTip(
-            "按住这一组的标题或边框拖动，可以把它挪到别的分组左/右/上/下 ——\n"
-            "松手在另一组的左半边就是并排到它左边（比如状态量在左、控制量在右）。"
+            "按住标题或边框，将本组拖到同一设备内其他分组的左、右、上或下方。"
         )
         grid = QGridLayout(box)
         grid.setContentsMargins(12, 16, 12, 12)
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(10)
 
-        order = self._sorted_entries(name, entries)
-        self._group_entries[name] = order
-        self._groups[name] = box
+        order = self._sorted_entries(key, name, [pid for pid, _point in entries])
+        self._group_entries[key] = order
+        self._groups[key] = box
         widgets: dict[str, QWidget] = {}
-        for device, point in entries:
-            pid = f"{device.name}.{point.name}"
+        for pid, point in entries:
             widget = self._make_widget(pid, point)
             self._items[pid] = widget
             widgets[pid] = widget
@@ -321,10 +352,9 @@ class DashboardPage(QWidget):
         self._fill_grid(grid, [widgets[pid] for pid in order], COLUMNS)
         for column in range(COLUMNS):
             grid.setColumnStretch(column, 1)
-        self._group_columns[name] = COLUMNS
+        self._group_columns[key] = COLUMNS
         # 按住标题/边框把整组拖走
         box.installEventFilter(_GroupDragFilter(self, box))
-        return box
 
     # -------------------------------------------------- 分组位置（拖整组）
 
@@ -338,47 +368,63 @@ class DashboardPage(QWidget):
         """当前分组怎么摆（一行一个列表，最多两个并排）。"""
         return [list(row) for row in self._group_rows]
 
-    def _normalize_group_rows(self, names: list[str]) -> None:
-        """把记住的分组位置收敛到"只含现有分组、一行最多两个、不重复"。"""
-        valid = set(names)
+    def group_label(self, key: str) -> str:
+        """用于状态栏日志的设备名与分组名。"""
+        return f"{self._group_devices[key]} / {self._groups[key].title()}"
+
+    def _normalize_group_rows(self, keys: dict[str, str]) -> list[list[str]]:
+        """将旧的组名行投影到当前设备，优先还原设备自己的摆法。"""
+        saved_keys = {key for row in self._saved_group_rows for key in row}
+        lookup = {name: key for name, key in keys.items() if key not in saved_keys}
+        lookup.update({key: key for key in keys.values()})
         rows: list[list[str]] = []
         seen: set[str] = set()
-        for row in self._group_rows:
-            kept = [name for name in row if name in valid and name not in seen]
-            kept = kept[:MAX_GROUPS_PER_ROW]
-            for name in kept:
-                seen.add(name)
+        for row in self._saved_group_rows:
+            kept = []
+            for name in row:
+                key = lookup.get(name)
+                if key is None or key in seen:
+                    continue
+                seen.add(key)
+                kept.append(key)
+                if len(kept) == MAX_GROUPS_PER_ROW:
+                    break
             if kept:
                 rows.append(kept)
-        for name in names:
-            if name not in seen:
-                rows.append([name])
-                seen.add(name)
-        self._group_rows = rows
+        rows.extend([key] for key in keys.values() if key not in seen)
+        return rows
 
     def _apply_group_rows(self) -> None:
         """按 ``_group_rows`` 重新摆分组：独占一行占两列，并排各占一列。"""
-        for box in self._groups.values():
-            self.container_layout.removeWidget(box)
-        while self.container_layout.count():
-            item = self.container_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
+        self.container._clear_highlight()
+        for widget in (*self._groups.values(), *self._device_headings.values()):
+            self.container_layout.removeWidget(widget)
+        self.container_layout.setRowStretch(self._stretch_row, 0)
 
-        for row_index, row in enumerate(self._group_rows):
-            span = max(1, MAX_GROUPS_PER_ROW // max(1, len(row)))
+        device = None
+        row_index = 0
+        for row in self._group_rows:
+            row_device = self._group_devices[row[0]]
+            if row_device != device:
+                device = row_device
+                heading = self._device_headings.get(device)
+                if heading is not None:
+                    self.container_layout.addWidget(heading, row_index, 0, 1, MAX_GROUPS_PER_ROW)
+                    heading.show()
+                    row_index += 1
+            span = MAX_GROUPS_PER_ROW // len(row)
             columns = COLUMNS if len(row) == 1 else max(1, COLUMNS // 2)
-            for column, name in enumerate(row):
-                box = self._groups.get(name)
-                if box is None:
-                    continue
+            for column, key in enumerate(row):
+                box = self._groups[key]
                 self.container_layout.addWidget(
                     box, row_index, column * span, 1, span
                 )
-                self._set_group_columns(name, columns)
+                self._set_group_columns(key, columns)
+                box.show()
+            row_index += 1
         # 底部留白，别让最后一行被拉满整屏
-        self.container_layout.setRowStretch(len(self._group_rows), 1)
+        self._stretch_row = row_index
+        self.container_layout.setRowStretch(row_index, 1)
 
     def _set_group_columns(self, name: str, columns: int) -> None:
         if self._group_columns.get(name) == columns:
@@ -395,15 +441,20 @@ class DashboardPage(QWidget):
         for column in range(COLUMNS):
             grid.setColumnStretch(column, 1 if column < columns else 0)
 
+    def _can_move_group(self, name: str, target: str) -> bool:
+        return (
+            name != target
+            and name in self._group_devices
+            and self._group_devices[name] == self._group_devices.get(target)
+        )
+
     def move_group(self, name: str, target: str, zone: str) -> bool:
         """把整个分组挪到 ``target`` 的某一侧。
 
         ``zone``：``left`` / ``right`` 并排（一行最多两个），``above`` / ``below`` 单独占一行。
         返回位置是否真的变了。
         """
-        if not name or not target or name == target:
-            return False
-        if name not in self._groups or target not in self._groups:
+        if not self._can_move_group(name, target):
             return False
 
         rows = [[item for item in row if item != name] for row in self._group_rows]
@@ -425,20 +476,24 @@ class DashboardPage(QWidget):
         if rows == self._group_rows:
             return False
         self._group_rows = rows
+        # 保留暂时隐藏或属于其他工程的分组位置，日后再次显示时仍可还原。
+        inactive_rows = [
+            [key for key in row if key not in self._groups]
+            for row in self._saved_group_rows
+        ]
+        self._saved_group_rows = self.group_rows() + [row for row in inactive_rows if row]
         self._apply_group_rows()
-        self.groupLayoutChanged.emit(self.group_rows())
+        self.groupLayoutChanged.emit([list(row) for row in self._saved_group_rows])
         return True
 
     # -------------------------------------------------- 顺序（中键拖动）
 
-    def _sorted_entries(self, name: str, entries: list) -> list[str]:
+    def _sorted_entries(self, key: str, name: str, pids: list[str]) -> list[str]:
         """按用户拖出来的顺序排点号；没记过的排在后面（保持工程里的原顺序）。"""
-        pids = [f"{device.name}.{point.name}" for device, point in entries]
-        wanted = self._order.get(name) or []
-        seen = {pid for pid in wanted}
-        head = [pid for pid in wanted if pid in pids]
-        tail = [pid for pid in pids if pid not in seen]
-        return head + tail
+        wanted = self._order.get(key, self._order.get(name)) or []
+        visible = set(pids)
+        head = dict.fromkeys(pid for pid in wanted if pid in visible)
+        return list(head) + [pid for pid in pids if pid not in head]
 
     @staticmethod
     def _fill_grid(grid: QGridLayout, widgets: list[QWidget], columns: int = COLUMNS) -> None:
@@ -476,13 +531,23 @@ class DashboardPage(QWidget):
         target_index = order.index(target_pid)
         order.remove(pid)
         order.insert(target_index, pid)
-        self._order[group] = list(order)
+        # 保留同组隐藏点位占用的原位置，将新顺序填入可见点位的位置。
+        saved = self._order.get(group, self._order.get(self._groups[group].title())) or []
+        device = self._group_devices[group]
+        reordered = iter(order)
+        saved_order = []
+        for saved_pid in dict.fromkeys(saved):
+            if saved_pid in order:
+                saved_order.append(next(reordered))
+            elif saved_pid not in self._items and saved_pid.startswith(f"{device}."):
+                saved_order.append(saved_pid)
+        self._order[group] = [*saved_order, *reordered]
         self._fill_grid(
             self._groups[group].layout(),
             [self._items[p] for p in order],
             self._group_columns.get(group, COLUMNS),
         )
-        self.orderChanged.emit(group, list(order))
+        self.orderChanged.emit(group, self._order[group].copy())
         return True
 
     def reset_order(self) -> None:

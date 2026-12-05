@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -50,6 +51,7 @@ from .. import theme
 from ..dialogs.curve_style import CurveStyleDialog
 from ..scope_canvas import DIV_X, ScopeCanvas, ScopeChannel, curve_swatch, scope_palette_indices
 from ..widgets import ElidedLabel
+from .external_scope import ExternalScopePane
 
 TIMEBASES = [("1 秒/格", 1.0), ("2 秒/格", 2.0), ("5 秒/格", 5.0),
              ("10 秒/格", 10.0), ("30 秒/格", 30.0), ("2 分/格", 120.0), ("5 分/格", 300.0)]
@@ -92,8 +94,30 @@ class ScopePage(QWidget):
         #: 时基下拉是按哪套档位填的（模式/点数/采样间隔），变了才重建
         self._timebase_signature = None
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        source_row = QHBoxLayout()
+        source_row.addWidget(QLabel("数据源"))
+        self.source_combo = QComboBox()
+        self.source_combo.setObjectName("scopeDataSource")
+        self.source_combo.setAccessibleName("示波器数据源")
+        self.source_combo.addItem("工程点位", "project")
+        self.source_combo.addItem("外接示波器", "external")
+        source_row.addWidget(self.source_combo)
+        source_row.addStretch(1)
+        layout.addLayout(source_row)
+        sources = QStackedWidget()
+        layout.addWidget(sources, 1)
+        points = QWidget()
+        sources.addWidget(points)
+        self.external_scope = ExternalScopePane()
+        sources.addWidget(self.external_scope)
+        self.source_combo.currentIndexChanged.connect(sources.setCurrentIndex)
+        self.source_combo.currentIndexChanged.connect(self._auto_reload_history)
+
+        root = QVBoxLayout(points)
+        root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
 
         splitter = QSplitter(Qt.Horizontal)
@@ -178,14 +202,18 @@ class ScopePage(QWidget):
         self._history_timer.start(5000)
 
     def _auto_reload_history(self) -> None:
-        if self.isVisible() and not self._history_paused:
+        if self.isVisible() and self.source_combo.currentData() == "project" and not self._history_paused:
             self.reload_history()
 
     def showEvent(self, event) -> None:  # noqa: item2
         """切换到本页时立即刷一次录波历史，保证看到的是最新数据。"""
         super().showEvent(event)
-        if not self._history_paused:
-            self.reload_history()
+        self._auto_reload_history()
+
+    def select_source(self, source: str) -> None:
+        index = self.source_combo.findData(source)
+        if index >= 0:
+            self.source_combo.setCurrentIndex(index)
 
     # -------------------------------------------------- 控制栏
 
@@ -654,6 +682,7 @@ class ScopePage(QWidget):
         self.hint.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
         self.history_hint.setStyleSheet(f"color: {theme.TEXT_DIM};")
         self.canvas.refresh_styles()
+        self.external_scope.canvas.refresh_styles()
         with QSignalBlocker(self.channel_list):
             for row in range(self.channel_list.count()):
                 item = self.channel_list.item(row)
@@ -866,6 +895,7 @@ class ScopePage(QWidget):
         不限于工程里标了「示波器=是」的点位 —— 现场临时想看某个量是常事。
         返回是否成功（工程里没有这个点位则失败）。
         """
+        self.select_source("project")
         channel = self._channels.get(pid)
         if channel is None:
             found = self.project.find_point(pid)
@@ -1279,6 +1309,7 @@ class ScopePage(QWidget):
 
     def focus_point(self, pid: str) -> None:
         """把某个点位设为可见（从仪表盘波形卡片或示意图跳过来时用）。"""
+        self.select_source("project")
         channel = self._channels.get(pid)
         if channel is None:
             self.hint.setText(f"示波器里没有点位 {pid}（可在参数表里把它标记为 示波器=是）")

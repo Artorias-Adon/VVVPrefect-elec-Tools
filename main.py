@@ -7,6 +7,7 @@
     python main.py --project-home D:/VVPproject   # 指定工程仓库目录
     python main.py --db D:/data/x.db    # 覆盖历史库路径（自定义路径 = 松散模式）
     python main.py --sim                # 演示模式：同时拉起内置仿真器并开始采集
+    python main.py --version            # 显示软件版本
 
 工程仓库（VVPproject）默认不用手填：见 :func:`icomm.core.project_store.discover_project_home`。
 软件目录里只放软件，工程与测试结果都落在工程仓库里：
@@ -27,7 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
-from icomm import APP_NAME, APP_SHORT  # noqa: E402
+from icomm import APP_NAME, APP_SHORT, APP_VERSION  # noqa: E402
 from icomm.core import project as project_io  # noqa: E402
 from icomm.core import project_store  # noqa: E402
 from icomm.core import settings as app_settings  # noqa: E402
@@ -99,8 +100,8 @@ def load_startup_project(args, workdir: str, settings):
 
 
 def main() -> int:
-    base = app_base_dir()
     parser = argparse.ArgumentParser(description=APP_NAME)
+    parser.add_argument("--version", action="version", version=f"{APP_SHORT} {APP_VERSION}")
     parser.add_argument(
         "--project",
         default="",
@@ -128,6 +129,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    base = app_base_dir()
     settings = app_settings.load_settings(base)
     # 工程仓库：命令行 > 软件设置 > 自动查找（环境变量/向上找/文档目录/就近新建）
     preferred = args.project_home or args.workdir or settings.project_home

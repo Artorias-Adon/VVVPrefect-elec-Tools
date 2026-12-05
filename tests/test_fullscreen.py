@@ -13,16 +13,16 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QPoint, QRect, QSize, Qt  # noqa: E402
 from PySide6.QtGui import QKeySequence  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea  # noqa: E402
 
 from icomm.core import project as project_io  # noqa: E402
 from icomm.core import project_store  # noqa: E402
 from icomm.core import settings as app_settings  # noqa: E402
 from icomm.ui.dialogs.settings_dialog import SettingsDialog  # noqa: E402
-from icomm.ui.main_window import MainWindow  # noqa: E402
+from icomm.ui.main_window import NAV_ITEMS, MainWindow  # noqa: E402
 
 _app: QApplication | None = None
 
@@ -165,6 +165,111 @@ class MainWindowFullscreenTest(WindowCase):
         with mock.patch.object(window, "showMaximized") as show_maximized:
             window.set_fullscreen(False)
         self.assertTrue(show_maximized.called, "进全屏前是最大化，退出后要还回去")
+
+
+class WindowLayoutTest(WindowCase):
+    def assert_inside(self, child, ancestor) -> None:
+        self.assertTrue(child.isVisibleTo(ancestor))
+        self.assertFalse(child.size().isEmpty())
+        self.assertTrue(ancestor.rect().contains(QRect(child.mapTo(ancestor, QPoint()), child.size())))
+
+    def reset_button(self, window: MainWindow) -> QPushButton:
+        return next(button for button in window.overview_page.findChildren(QPushButton)
+                    if button.text() == "复位视图")
+
+    def test_controls_fit_at_available_sizes_with_both_console_tabs(self) -> None:
+        self.project.watch_favorites = [self.project.all_point_ids()[0]]
+        window = self.make_window()
+        reset = self.reset_button(window)
+        # 1920×1080 和 1366×768 在不同缩放下，扣除任务栏后的逻辑工作区。
+        sizes = [(1920, 1040), (1536, 832), (1280, 693), (1366, 728), (1093, 582), (910, 485)]
+        for width, height in sizes:
+            with self.subTest(width=width, height=height):
+                window.keypad_dock.hide()
+                window.resize(width, height)
+                _app.processEvents()
+                self.assertEqual(window.size(), QSize(width, height))
+                self.assert_inside(reset, window.centralWidget())
+                self.assert_inside(window.status_clock, window.statusBar())
+
+                window.show_keypad_dock()
+                _app.processEvents()
+                self.assertEqual(window.size(), QSize(width, height))
+                self.assert_inside(window.keypad_dock, window)
+                self.assert_inside(window.console_tabs.tabBar(), window.keypad_dock)
+                flyout = window.keypad_panel.flyout
+                for control in (flyout.device_combo, flyout.pick_button, flyout.float_button, flyout.scroll):
+                    self.assert_inside(control, window.keypad_panel)
+                self.assert_inside(reset, window.centralWidget())
+
+                tabs = window.console_tabs.tabBar()
+                QTest.mouseClick(tabs, Qt.LeftButton, pos=tabs.tabRect(1).center())
+                _app.processEvents()
+                self.assertIs(window.console_tabs.currentWidget(), window.watch_panel)
+                self.assert_inside(window.watch_panel.tree, window.keypad_dock)
+                self.assert_inside(window.watch_panel.remove_button, window.keypad_dock)
+                self.assertEqual(window.watch_panel.tree.topLevelItemCount(), 1)
+                self.assert_inside(reset, window.centralWidget())
+                self.assert_inside(window.status_clock, window.statusBar())
+
+    def test_large_pages_scroll_and_return_to_a_fitting_overview(self) -> None:
+        window = self.make_window()
+        window.resize(910, 485)
+        window.show_keypad_dock()
+        area = window.centralWidget().findChild(QScrollArea, options=Qt.FindDirectChildrenOnly)
+        horizontal = area.horizontalScrollBar()
+        vertical = area.verticalScrollBar()
+        window.nav.setCurrentRow(NAV_ITEMS.index("示波器"))
+        _app.processEvents()
+        self.assertGreater(horizontal.maximum(), 0)
+        self.assertGreater(vertical.maximum(), 0)
+        horizontal.setValue(horizontal.maximum())
+        vertical.setValue(vertical.maximum())
+        self.assertEqual(window.scope_page.width() - horizontal.value(), area.viewport().width())
+        self.assertEqual(window.scope_page.height() - vertical.value(), area.viewport().height())
+        window.nav.setCurrentRow(NAV_ITEMS.index("主页"))
+        _app.processEvents()
+        self.assertEqual((horizontal.maximum(), vertical.maximum()), (0, 0))
+        self.assert_inside(self.reset_button(window), area.viewport())
+
+    def test_long_labels_leave_room_for_the_clock_at_largest_ui_font(self) -> None:
+        self.project.diagram.title = "工程主回路示意图" * 40
+        window = self.make_window(appearance={"font_size": 20, "density": "宽松"})
+        window.resize(910, 485)
+        window.show_keypad_dock()
+        message = "组态文件中的操作记录" * 80
+        window._log_status(message)
+        window.status_storage.setText("归档统计 " * 80)
+        _app.processEvents()
+        self.assertEqual(window.size(), QSize(910, 485))
+        self.assertTrue(window.status_last.toolTip().endswith(message))
+        self.assertEqual(window.overview_page.title.toolTip(), self.project.diagram.title)
+        self.assert_inside(self.reset_button(window), window.centralWidget())
+        self.assert_inside(window.status_clock, window.statusBar())
+        clock = window.status_clock
+        self.assertGreaterEqual(clock.contentsRect().width(), clock.fontMetrics().horizontalAdvance(clock.text()))
+
+    def test_maximize_restore_and_maximize_with_console_visible(self) -> None:
+        window = self.make_window()
+        initial = window.size()
+        window.showMaximized()
+        _app.processEvents()
+        window.show_keypad_dock()
+        _app.processEvents()
+        self.assertTrue(window.isMaximized())
+        self.assertTrue(window.screen().availableGeometry().contains(window.geometry()))
+        self.assert_inside(window.keypad_dock, window)
+        self.assert_inside(self.reset_button(window), window.centralWidget())
+        window.showNormal()
+        _app.processEvents()
+        self.assertEqual(window.size(), initial)
+        window.show_watch_dock()
+        window.showMaximized()
+        _app.processEvents()
+        self.assertTrue(window.isMaximized())
+        self.assertTrue(window.screen().availableGeometry().contains(window.geometry()))
+        self.assert_inside(window.watch_panel.tree, window)
+        self.assert_inside(window.status_clock, window.statusBar())
 
 
 class SettingsDialogFullscreenTest(WindowCase):

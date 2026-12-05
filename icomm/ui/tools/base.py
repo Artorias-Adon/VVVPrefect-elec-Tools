@@ -77,6 +77,8 @@ class ToolContext:
     param_history_path: str = ""
     #: 工具之间共享的字典：让自动化核心这类"服务"能被各工具取用
     services: dict[str, Any] = field(default_factory=dict)
+    #: 在示波器页切换到外接数据源
+    open_external_scope: Callable[[], None] | None = None
 
     def report(self, message: str, level: str = "info") -> None:
         if self.log is not None:

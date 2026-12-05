@@ -940,6 +940,7 @@ class Project:
     scope_view: ScopeView = field(default_factory=ScopeView)
     home_view: str = "diagram"
     workbench_points: list[str] = field(default_factory=list)
+    watch_favorites: list[str] = field(default_factory=list)
 
     # -------------------------------------------------- 查询辅助
 
@@ -996,6 +997,7 @@ class Project:
             "scope_view": asdict(self.scope_view),
             "home_view": self.home_view,
             "workbench_points": list(self.workbench_points),
+            "watch_favorites": list(self.watch_favorites),
         }
 
     @classmethod
@@ -1014,6 +1016,12 @@ class Project:
         project.folder_name = declared.strip() if isinstance(declared, str) else ""
         project.channels = [ChannelDef.from_dict(c) for c in data.get("channels", [])]
         project.devices = [DeviceDef.from_dict(d) for d in data.get("devices", [])]
+        favorites = data.get("watch_favorites")
+        if isinstance(favorites, list):
+            known = set(project.all_point_ids())
+            project.watch_favorites = list(dict.fromkeys(
+                pid for pid in favorites if isinstance(pid, str) and pid in known
+            ))
         project.periodic_writes = [
             PeriodicWriteDef.from_dict(p) for p in data.get("periodic_writes", [])
         ]

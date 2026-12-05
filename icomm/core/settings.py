@@ -117,6 +117,7 @@ class AppSettings:
 
     #: 右侧「按键控制台」停靠面板上次是不是开着
     keypad_dock_visible: bool = False
+    watch_dock_visible: bool = False
 
     # ---- DSP 程序烧写 ----
     #: SCI 烧写协议参数（``sci_flash.SciProfile.to_dict()``；空 = 用内置档案）
@@ -135,11 +136,10 @@ class AppSettings:
     flash_external_exe: str = ""
     flash_external_args: str = "{exe} --port {port} --baud {baud} --file {file}"
 
-    #: 运行监视页里各分组的显示顺序（分组名 -> 点号列表，中键拖出来的）
+    #: 运行监视页里各设备分组的显示顺序（设备分组键 -> 点号列表）
     display_order: dict[str, Any] = field(default_factory=dict)
 
-    #: 运行监视页里分组整体的摆法：一行一个列表，最多两个并排（拖整组拖出来的）。
-    #: 例如 ``[["直流侧"], ["状态量", "控制量"]]`` 就是"状态量在左、控制量在右"。
+    #: 运行监视页里设备分组的摆法：一行一个列表，同设备最多两个并排。
     display_group_rows: list[Any] = field(default_factory=list)
 
     # ---- 数据 ----
@@ -244,6 +244,7 @@ class AppSettings:
                 )
             self.key_usage = usage
         self.keypad_dock_visible = bool(self.keypad_dock_visible)
+        self.watch_dock_visible = bool(self.watch_dock_visible)
         # 烧写：参数按字典存，坏内容一律清掉（协议层自己会再兜一层）
         if not isinstance(self.flash_profile, dict):
             self.flash_profile = {}
@@ -315,9 +316,11 @@ class AppSettings:
                         continue
                     seen_groups.add(name)
                     kept.append(name)
+                    if len(kept) == 2:
+                        break
                 if kept:
-                    rows.append(kept[:2])
-            self.display_group_rows = rows[:40]
+                    rows.append(kept)
+            self.display_group_rows = rows
         self.archive_auto_purge = bool(self.archive_auto_purge)
         self.archive_purge_interval_minutes = _clamp_int(
             self.archive_purge_interval_minutes, 1, 24 * 60, 30
