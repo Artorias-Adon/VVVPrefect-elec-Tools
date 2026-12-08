@@ -76,7 +76,7 @@ from .pages.report import ReportPage
 from .pages.scope import ScopePage
 from .pages.trend import TrendPage
 from .qtboot import prepare_qt
-from .tool_dock import TOOL_PAGE_PREFIX, NavList, install_page_grip
+from .tool_dock import TOOL_PAGE_PREFIX, NavList, SourceNavEntry, install_page_grip
 from .tools.mini_scope import MiniScopeWindow
 from .widgets import ElidedLabel, WaveCard
 from .watch_widgets import PointWatchWindow, WatchFavorites
@@ -378,8 +378,10 @@ class MainWindow(QMainWindow):
         self.nav.setContextMenuPolicy(Qt.CustomContextMenu)
         self.nav.customContextMenuRequested.connect(self._show_nav_menu)
         self.nav.toolDropped.connect(self.embed_tool)
-        for index, name in enumerate(NAV_ITEMS):
-            self._add_nav_item(name, ("page", index))
+        page_items = [self._add_nav_item(name, ("page", index)) for index, name in enumerate(NAV_ITEMS)]
+        self._dashboard_nav_item = page_items[NAV_ITEMS.index("运行监视")]
+        self.dashboard_nav = SourceNavEntry(self._dashboard_nav_item, self.nav)
+        self.nav.setItemWidget(self._dashboard_nav_item, self.dashboard_nav)
         self.nav.setCurrentRow(0)
         self.nav.currentRowChanged.connect(self._on_nav)
         layout.addWidget(self.nav)
@@ -390,9 +392,13 @@ class MainWindow(QMainWindow):
         self.scope_page.output_path = self.output_path
         self.scope_page.curveStyleChanged.connect(self._on_scope_curve_changed)
         self.scope_page.viewChanged.connect(self._scope_view_changed)
+        self.dashboard_nav.activated.connect(lambda: self._show_dashboard_device(None))
+        self.dashboard_nav.sourceSelected.connect(self._show_dashboard_device)
         self._create_pages()
         page_scroll = scrollable_page(self.stack)
         self.stack.currentChanged.connect(lambda _index: page_scroll.ensureVisible(0, 0))
+        self.stack.currentChanged.connect(self._sync_dashboard_nav)
+        self._update_dashboard_nav()
         layout.addWidget(page_scroll, 1)
 
     def _create_pages(self) -> None:
@@ -545,6 +551,7 @@ class MainWindow(QMainWindow):
         """
         current = self.stack.currentWidget()
         index = self.stack.indexOf(current) if current is not None else 0
+        dashboard_device = self.dashboard_page.selected_device
         # 报文信号接的是**页面实例**，旧页面删掉后这条线就断了；重造后要接回来，
         # 否则换过主题以后「通信监视 → 原始报文」永远空白（采集其实照常在跑）。
         try:
@@ -562,6 +569,8 @@ class MainWindow(QMainWindow):
         if 0 <= index < self.stack.count():
             self.stack.setCurrentIndex(index)
         self._rebuild_pages(rebuild_scope=False)
+        self.dashboard_page.select_device(dashboard_device)
+        self._sync_dashboard_nav()
         self.scope_page.refresh_appearance()
         if self.nav.currentRow() == 0 and self.project.home_view == "device":
             self._show_home()
@@ -1129,6 +1138,21 @@ class MainWindow(QMainWindow):
         self.status_last.setText(f"{time.strftime('%H:%M:%S')} {text}")
 
     # -------------------------------------------------- 导航
+
+    def _show_dashboard_device(self, device: str | None) -> None:
+        self.dashboard_page.select_device(device)
+        self.nav.setCurrentItem(self._dashboard_nav_item)
+        self.stack.setCurrentWidget(self.dashboard_page)
+        self._sync_dashboard_nav()
+
+    def _update_dashboard_nav(self) -> None:
+        sources = self.dashboard_page.device_sources
+        self.dashboard_nav.set_sources(tuple((name, name) for name in sources) if len(sources) > 1 else ())
+        self._sync_dashboard_nav()
+
+    def _sync_dashboard_nav(self) -> None:
+        active = self.stack.currentWidget() is self.dashboard_page
+        self.dashboard_nav.set_selection(active, self.dashboard_page.selected_device)
 
     def _add_nav_item(self, text: str, data: tuple) -> QListWidgetItem:
         """往左侧栏加一条。``data`` 决定这一条是什么：``("page", 序号)`` 或 ``("tool", 工具名)``。"""
@@ -2188,6 +2212,7 @@ class MainWindow(QMainWindow):
         """工程对象换掉（或整体改动）后，让各页面重新绑定。"""
         self.overview_page.set_project(self.project, self.paths.config_dir or self.paths.root)
         self.dashboard_page.rebuild(self.project)
+        self._update_dashboard_nav()
         if rebuild_scope:
             self.scope_page.set_project(self.project)
             self.scope_page.set_preferences(self.settings)

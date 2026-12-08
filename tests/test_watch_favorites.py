@@ -9,11 +9,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMenu, QTabWidget
+from PySide6.QtWidgets import QApplication, QGroupBox, QMenu, QTabWidget
 
 from icomm.core import project_store
 from icomm.core.models import DeviceDef, PointDef, Project
 from icomm.ui.main_window import MainWindow, NAV_ITEMS
+from icomm.ui.widgets import GaugeWidget, LampWidget, ValueCard, WaveCard
 
 
 def demo_project(name):
@@ -94,17 +95,24 @@ class WatchFavoritesTest(unittest.TestCase):
         self.publish(**{"甲柜.U": 11.5, "乙柜.U": 22.5})
         self.assertTrue(a.isVisible() and b.isVisible())
         self.assertEqual((a.value.text(), b.value.text()), ("11.5 V", "22.5 V"))
-        tree = win.watch_panel.tree
-        self.assertEqual([tuple(tree.topLevelItem(i).text(col) for col in range(3))
-                          for i in range(tree.topLevelItemCount())],
-                         [("甲柜", "电压", "11.5 V"), ("乙柜", "电压", "22.5 V")])
+        cards = win.watch_panel._cards
+        self.assertEqual(list(cards), ["甲柜.U", "乙柜.U"])
+        for pid, value in (("甲柜.U", "11.5"), ("乙柜.U", "22.5")):
+            card = cards[pid]
+            dashboard_card = win.dashboard_page._items[pid]
+            self.assertIs(type(card), type(dashboard_card))
+            self.assertEqual(card.accessibleName(), f"{pid.split('.')[0]} · 电压")
+            self.assertEqual(card.value_label.text(), value)
+            self.assertEqual(card.value_label.text(), dashboard_card.value_label.text())
+            self.assertEqual(card.unit_label.text(), dashboard_card.unit_label.text())
         win.keypad_dock.close()
         self.assertFalse(win.action_watch.isChecked())
         win.action_watch.trigger()
-        tree.setCurrentItem(tree.topLevelItem(0))
+        QTest.mouseClick(cards["甲柜.U"], Qt.LeftButton)
+        self.assertTrue(cards["甲柜.U"].parentWidget().property("selected"))
         QTest.mouseClick(win.watch_panel.remove_button, Qt.LeftButton)
         self.assertEqual(self.project.watch_favorites, ["乙柜.U"])
-        self.assertEqual(tree.topLevelItemCount(), 1)
+        self.assertEqual(list(cards), ["乙柜.U"])
         a.close()
         self.assertEqual(list(win._watch_windows), ["乙柜.U"])
 
@@ -121,18 +129,52 @@ class WatchFavoritesTest(unittest.TestCase):
         win._open_project_path(other_paths.project_file)
         self.assertEqual(win._watch_windows, {})
         self.assertEqual(win.project.watch_favorites, [])
-        self.assertEqual(win.watch_panel.tree.topLevelItemCount(), 0)
+        self.assertFalse(win.watch_panel._cards)
         win.nav.setCurrentRow(NAV_ITEMS.index("运行监视"))
         self.choose_card_action("乙柜.U", "加入观察收藏栏")
         win.bridge.tagsUpdated.emit(old_values)
-        self.assertEqual(win.watch_panel.tree.topLevelItem(0).text(2), "等待数据")
+        self.assertEqual(win.watch_panel._cards["乙柜.U"].value_label.text(), "--")
         win._open_project_path(self.paths.project_file)
         self.assertEqual(win.project.watch_favorites, ["乙柜.U"])
-        self.assertEqual(win.watch_panel.tree.topLevelItem(0).text(2), "等待数据")
+        self.assertEqual(win.watch_panel._cards["乙柜.U"].value_label.text(), "--")
         target = os.path.join(win.workdir, "portable.iprj")
         project_store.save_project_as_iprj(win.project, win.paths, target)
         restored, _ = project_store.open_project(target, workdir=win.workdir)
         self.assertEqual(restored.watch_favorites, ["乙柜.U"])
+
+    def test_favorites_use_dashboard_display_types_and_keep_writable_points_read_only(self):
+        win = self.window
+        device = self.project.devices[0]
+        device.points.extend([
+            PointDef(name="gauge", label="仪表", group="直流侧", display="gauge"),
+            PointDef(name="lamp", label="状态", group="直流侧", display="lamp"),
+            PointDef(name="wave", label="波形", group="波形分组", display="wave"),
+            PointDef(name="write", label="设定", group="直流侧", writable=True,
+                     write_min=0, write_max=10),
+        ])
+        win.dashboard_page.rebuild(self.project)
+        for name in ("gauge", "lamp", "wave", "write"):
+            win._add_watch_favorite(f"甲柜.{name}")
+        self.app.processEvents()
+        cards = win.watch_panel._cards
+        for name, card_type in (("gauge", GaugeWidget), ("lamp", LampWidget), ("wave", WaveCard),
+                                ("write", ValueCard)):
+            pid = f"甲柜.{name}"
+            self.assertIs(type(cards[pid]), card_type)
+            self.assertIs(type(win.dashboard_page._items[pid]), card_type)
+        self.assertEqual({group.title() for group in win.watch_panel.findChildren(QGroupBox)},
+                         {"直流侧", "波形分组"})
+        write = cards["甲柜.write"]
+        self.assertIsNotNone(win.dashboard_page._items["甲柜.write"].write_box)
+        self.assertIsNone(write.write_box)
+        self.assertIsNone(write.write_slider)
+        self.assertEqual(write.command_buttons, [])
+        self.publish(**{"甲柜.wave": [0, 1, 0], "甲柜.write": 7})
+        self.assertEqual(cards["甲柜.wave"].info_label.text(),
+                         win.dashboard_page._items["甲柜.wave"].info_label.text())
+        value = write.value_label.text()
+        win._refresh_appearance()
+        self.assertEqual(win.watch_panel._cards["甲柜.write"].value_label.text(), value)
 
     def test_legacy_and_duplicate_saved_ids(self):
         row = self.project.to_dict()

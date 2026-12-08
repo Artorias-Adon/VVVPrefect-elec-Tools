@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from ...core.models import PointDef, point_id
 from .. import theme
 from ..scope_canvas import scope_palette_indices
-from ..widgets import GaugeWidget, LampWidget, StatusBadge, ValueCard, WaveCard
+from ..widgets import StatusBadge, ValueCard, WaveCard, make_point_widget, point_device_heading
 
 #: 每个分组内的列数（独占一行时）
 COLUMNS = 4
@@ -224,6 +224,7 @@ class DashboardPage(QWidget):
         self._groups: dict[str, QGroupBox] = {}
         self._group_devices: dict[str, str] = {}
         self._device_headings: dict[str, QLabel] = {}
+        self._selected_device: str | None = None
         #: 每个分组内部用几列（独占一行 4 列，并排时减半）
         self._group_columns: dict[str, int] = {}
         self._drag_pid: str | None = None
@@ -264,6 +265,8 @@ class DashboardPage(QWidget):
     # -------------------------------------------------- 构建
 
     def rebuild(self, project) -> None:
+        if project is not self.project:
+            self._selected_device = None
         self.project = project
         self._palette_indices = scope_palette_indices(project)
         self._items.clear()
@@ -303,6 +306,8 @@ class DashboardPage(QWidget):
                 (point_id(device.name, point.name), point)
             )
 
+        if len(groups) < 2 or self._selected_device not in groups:
+            self._selected_device = None
         if not groups:
             hint = QLabel("当前工程没有可显示的点位。请到「设备与点位」启用设备并配置点位显示。")
             hint.setAlignment(Qt.AlignCenter)
@@ -312,14 +317,7 @@ class DashboardPage(QWidget):
 
         for device, device_groups in groups.items():
             if len(groups) > 1:
-                heading = QLabel(self.container)
-                heading.setTextFormat(Qt.PlainText)
-                heading.setText(device)
-                heading.setStyleSheet(
-                    f"color: {theme.TEXT}; background: {theme.BG_PANEL}; font-weight: bold;"
-                    f"border-left: 3px solid {theme.ACCENT}; padding: 6px 10px;"
-                )
-                self._device_headings[device] = heading
+                self._device_headings[device] = point_device_heading(device, self.container)
             keys = {name: _group_key(device, name) for name in device_groups}
             for name, entries in device_groups.items():
                 key = keys[name]
@@ -327,6 +325,31 @@ class DashboardPage(QWidget):
                 self._build_group(key, name, entries)
             self._group_rows.extend(self._normalize_group_rows(keys))
         self._apply_group_rows()
+        self._show_device_badges()
+
+    @property
+    def device_sources(self) -> tuple[str, ...]:
+        """Devices with points configured for display, in project order."""
+        return tuple(dict.fromkeys(self._group_devices.values()))
+
+    @property
+    def selected_device(self) -> str | None:
+        return self._selected_device
+
+    def select_device(self, device: str | None) -> None:
+        sources = self.device_sources
+        selected = device if len(sources) > 1 and device in sources else None
+        if selected == self._selected_device:
+            return
+        self._selected_device = selected
+        self._apply_group_rows()
+        self._show_device_badges()
+        self.scroll.verticalScrollBar().setValue(0)
+        self.scroll.horizontalScrollBar().setValue(0)
+
+    def _show_device_badges(self) -> None:
+        for device, badge in self._badges.items():
+            badge.setVisible(self._selected_device in (None, device))
 
     def _build_group(self, key: str, name: str, entries: list[tuple[str, PointDef]]) -> None:
         box = QGroupBox(name, self.container)
@@ -397,20 +420,25 @@ class DashboardPage(QWidget):
     def _apply_group_rows(self) -> None:
         """按 ``_group_rows`` 重新摆分组：独占一行占两列，并排各占一列。"""
         self.container._clear_highlight()
-        for widget in (*self._groups.values(), *self._device_headings.values()):
+        for key, widget in self._groups.items():
             self.container_layout.removeWidget(widget)
+            widget.setVisible(self._selected_device in (None, self._group_devices[key]))
+        for device, widget in self._device_headings.items():
+            self.container_layout.removeWidget(widget)
+            widget.setVisible(self._selected_device in (None, device))
         self.container_layout.setRowStretch(self._stretch_row, 0)
 
         device = None
         row_index = 0
         for row in self._group_rows:
             row_device = self._group_devices[row[0]]
+            if self._selected_device not in (None, row_device):
+                continue
             if row_device != device:
                 device = row_device
                 heading = self._device_headings.get(device)
                 if heading is not None:
                     self.container_layout.addWidget(heading, row_index, 0, 1, MAX_GROUPS_PER_ROW)
-                    heading.show()
                     row_index += 1
             span = MAX_GROUPS_PER_ROW // len(row)
             columns = COLUMNS if len(row) == 1 else max(1, COLUMNS // 2)
@@ -420,7 +448,6 @@ class DashboardPage(QWidget):
                     box, row_index, column * span, 1, span
                 )
                 self._set_group_columns(key, columns)
-                box.show()
             row_index += 1
         # 底部留白，别让最后一行被拉满整屏
         self._stretch_row = row_index
@@ -563,18 +590,11 @@ class DashboardPage(QWidget):
         return ""
 
     def _make_widget(self, pid: str, point) -> QWidget:
-        if point.display == "gauge" and not point.is_array:
-            widget = GaugeWidget(pid, point)
-        elif point.display == "lamp" and not point.is_array:
-            widget = LampWidget(pid, point)
-        elif point.is_array or point.display == "wave":
-            card = WaveCard(pid, point, palette_index=self._palette_indices[pid])
-            card.doubleClicked.connect(self.waveActivated.emit)
-            widget = card
-        else:
-            card = ValueCard(pid, point)
-            card.writeRequested.connect(self.writeRequested.emit)
-            widget = card
+        widget = make_point_widget(pid, point, palette_index=self._palette_indices[pid])
+        if isinstance(widget, WaveCard):
+            widget.doubleClicked.connect(self.waveActivated.emit)
+        elif isinstance(widget, ValueCard):
+            widget.writeRequested.connect(self.writeRequested.emit)
         # 所有点位控件都支持：双击打开参数对话框、右键弹操作菜单
         # （含「添加到示波器」，所以任意点位都能进示波器，不限于标了示波器=是的）
         widget.editRequested.connect(self.editRequested.emit)

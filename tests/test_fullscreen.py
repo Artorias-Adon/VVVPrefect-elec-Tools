@@ -206,9 +206,9 @@ class WindowLayoutTest(WindowCase):
                 QTest.mouseClick(tabs, Qt.LeftButton, pos=tabs.tabRect(1).center())
                 _app.processEvents()
                 self.assertIs(window.console_tabs.currentWidget(), window.watch_panel)
-                self.assert_inside(window.watch_panel.tree, window.keypad_dock)
+                self.assert_inside(window.watch_panel.scroll, window.keypad_dock)
                 self.assert_inside(window.watch_panel.remove_button, window.keypad_dock)
-                self.assertEqual(window.watch_panel.tree.topLevelItemCount(), 1)
+                self.assertEqual(len(window.watch_panel._cards), 1)
                 self.assert_inside(reset, window.centralWidget())
                 self.assert_inside(window.status_clock, window.statusBar())
 
@@ -268,7 +268,7 @@ class WindowLayoutTest(WindowCase):
         _app.processEvents()
         self.assertTrue(window.isMaximized())
         self.assertTrue(window.screen().availableGeometry().contains(window.geometry()))
-        self.assert_inside(window.watch_panel.tree, window)
+        self.assert_inside(window.watch_panel.scroll, window)
         self.assert_inside(window.status_clock, window.statusBar())
 
 

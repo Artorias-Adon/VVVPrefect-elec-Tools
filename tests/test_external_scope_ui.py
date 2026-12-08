@@ -11,7 +11,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QComboBox, QDialogButtonBox, QPushButton
 
 from icomm.core import project, project_store
 from icomm.ui.main_window import MainWindow
@@ -106,9 +106,42 @@ class ExternalScopeUiTest(unittest.TestCase):
         self.assertFalse(self.pane.web_button.isEnabled())
         self.assertFalse(self.pane.read_button.isEnabled())
         self.assertFalse(self.pane.canvas.channels)
+        dialog = self.pane._profile_dialog
+        self.assertIsNotNone(dialog)
+        models = dialog.findChild(QComboBox, "externalScopeProfileChoices")
+        self.assertEqual(models.count(), 1)
+        contact = next(button for button in dialog.findChildren(QPushButton) if button.text() == "联系作者")
+        with patch.object(QDesktopServices, "openUrl", return_value=True) as browser:
+            contact.click()
+            self.assertEqual(browser.call_args.args[0].toString(),
+                             "https://github.com/Artorias-Adon/VVVPrefect-elec-Tools/issues")
         self.pane.host_edit.setText("another.example")
+        self.assertIsNone(self.pane._profile_dialog)
         self.assertEqual(self.pane.identity_label.text(), "")
         self.assertTrue(self.pane.identify_button.isEnabled())
+
+    def test_manual_profile_is_only_offered_after_automatic_match_fails(self):
+        self.open_tool()
+        self.instrument.idn = "SIGLENT,Future Scope,SYNTHETIC,1.0"
+        self.pane.read_button.click()
+        self.finish_request()
+        self.assertEqual(self.instrument.commands, ["*IDN?"])
+        dialog = self.pane._profile_dialog
+        self.assertIsNotNone(dialog)
+        models = dialog.findChild(QComboBox, "externalScopeProfileChoices")
+        self.assertEqual(models.count(), 2)
+        models.setCurrentIndex(1)
+        buttons = dialog.findChild(QDialogButtonBox)
+        buttons.button(QDialogButtonBox.Ok).click()
+        self.assertIsNone(self.pane._profile_dialog)
+        self.assertEqual(self.pane.channel_combo.count(), 1)
+        self.assertEqual(self.instrument.commands, ["*IDN?"])
+        self.pane.read_button.click()
+        self.finish_request()
+        self.assertTrue(self.pane.canvas.channels)
+        self.pane.port_spin.setValue(15026)
+        self.assertIsNone(self.pane._manual_profile)
+        self.assertEqual(self.pane.channel_combo.count(), 4)
 
     def test_subnanosecond_cursors_use_the_same_sample_for_time_and_voltage(self):
         self.open_tool()

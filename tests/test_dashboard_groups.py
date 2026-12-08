@@ -237,6 +237,31 @@ class DeviceSectionsTest(unittest.TestCase):
         self.assertEqual(page.group_order(page.group_of("PCS-2.start")), ["PCS-2.mode", "PCS-2.start"])
         self.assertEqual(page.group_order(page.group_of("PCS-1.start")), ["PCS-1.start", "PCS-1.mode"])
 
+    def test_single_device_filter_preserves_all_layouts_and_live_values(self) -> None:
+        page = self._page()
+        self.assertEqual(page.device_sources, ("PCS-1", "PCS-2"))
+        first = page._items["PCS-1.start"]
+        second = page._items["PCS-2.start"]
+        rows = page.group_rows()
+        page.select_device("PCS-2")
+        self.assertFalse(first.isVisible())
+        self.assertTrue(second.isVisible())
+        self.assertFalse(page._badges["PCS-1"].isVisible())
+        self.assertTrue(page._badges["PCS-2"].isVisible())
+        self.assertFalse(page._device_headings["PCS-1"].isVisible())
+        self.assertEqual(page.group_rows(), rows)
+        page.on_tags({
+            "PCS-1.start": TagValue(pid="PCS-1.start", value=17, quality="good"),
+            "PCS-2.start": TagValue(pid="PCS-2.start", value=23, quality="good"),
+        })
+        page.select_device("PCS-1")
+        self.assertTrue(first.isVisible())
+        self.assertFalse(second.isVisible())
+        self.assertEqual(first.value_label.text(), "17")
+        page.select_device(None)
+        self.assertTrue(first.isVisible() and second.isVisible())
+        self.assertEqual(second.value_label.text(), "23")
+
     def test_write_and_context_use_each_cards_device_and_point_id(self) -> None:
         page = self._page()
         writes, menus = [], []
@@ -324,6 +349,36 @@ class GroupRowsPersistenceTest(unittest.TestCase):
         page.move_group(second, first, "right")
         saved = app_settings.load_settings(self.tmp.name).display_group_rows
         self.assertEqual(saved, [[first, second]] + [[n] for n in list(page._groups)[2:]])
+
+    def test_dashboard_sidebar_updates_and_returns_to_all(self) -> None:
+        window = self.window
+        window.show()
+        _app.processEvents()
+        sidebar = window.dashboard_nav
+        pcs, bms = (device.name for device in self.project.devices)
+        self.assertEqual(list(sidebar.buttons), [pcs, bms])
+        self.assertEqual(sidebar.geometry(), window.nav.visualItemRect(window._dashboard_nav_item))
+        self.assertLessEqual(sidebar.width(), window.nav.viewport().width())
+        self.assertEqual(window.nav.horizontalScrollBar().maximum(), 0)
+        QTest.mouseClick(sidebar.buttons[bms], Qt.LeftButton)
+        self.assertIs(window.stack.currentWidget(), window.dashboard_page)
+        self.assertTrue(sidebar.buttons[bms].isChecked())
+        self.assertEqual(window.dashboard_page.selected_device, bms)
+        window._refresh_appearance()
+        self.assertEqual(window.dashboard_page.selected_device, bms)
+        self.assertTrue(sidebar.buttons[bms].isChecked())
+        QTest.mouseClick(sidebar.title, Qt.LeftButton)
+        self.assertIsNone(window.dashboard_page.selected_device)
+        self.assertFalse(sidebar.buttons[bms].isChecked())
+        QTest.mouseClick(sidebar.buttons[bms], Qt.LeftButton)
+        self.project.devices[1].enabled = False
+        window._on_project_edited()
+        _app.processEvents()
+        self.assertFalse(sidebar.buttons)
+        self.assertIsNone(window.dashboard_page.selected_device)
+        self.project.devices[1].enabled = True
+        window._on_project_edited()
+        self.assertEqual(list(sidebar.buttons), [pcs, bms])
 
     def test_layout_is_restored_next_time(self) -> None:
         page = self.window.dashboard_page

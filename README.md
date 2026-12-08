@@ -4,7 +4,7 @@ VVPhmi 是面向电气设备联调和运行监视的开源上位机。按「通�
 
 ## 下载与启动
 
-当前版本 **v1.28.0**。在 GitHub 最新正式发行的 Assets 中按平台选包。[下载](https://github.com/Artorias-Adon/VVVPrefect-elec-Tools/releases/latest)
+最新正式发行版为 **v1.28.0**。在 GitHub 最新正式发行的 Assets 中按平台选包。[下载](https://github.com/Artorias-Adon/VVVPrefect-elec-Tools/releases/latest)
 
 | 平台 | 安装与启动 |
 | --- | --- |
@@ -34,23 +34,34 @@ macOS 安装说明随镜像提供，也可在仓库查看。[macOS 安装说明]
 
 ## 常用功能
 
-- **运行监视**按设备展示点位，再按参数表的「分组」列排列卡片。用中键拖动同组卡片，或拖动组标题，调整同一设备内的组顺序和并排布局。
-- **实时点位观察**可从点位右键菜单选择「在悬浮窗中观察」或「加入观察收藏栏」。浮窗与收藏栏显示实时值和通信质量。从「控制台 → 观察收藏栏」打开收藏，保存工程即可保留收藏项。
+- **运行监视**按设备展示点位，再按参数表的「分组」列排列卡片。有多台设备时，从左侧选择单台设备，点击「运行监视」返回全览。用中键拖动同组卡片，或拖动组标题，调整同一设备内的组顺序和并排布局。
+- **实时点位观察**可从点位右键菜单选择「在悬浮窗中观察」或「加入观察收藏栏」。从「控制台 → 观察收藏栏」打开按设备和分组排列的只读卡片。浮窗和收藏栏均显示实时值及通信质量，保存工程即可保留收藏项。
 - **单设备调试**工作台集中显示通信状态、关键实时值和最近报警，可直接打开曲线或操作点位。已有单设备工程可用「选择 → 设备工作台设为主页」切换。
 - **报警管理**从「编辑 → 报警规则…」配置越限、位状态、故障码和通信中断等规则。在「报警记录」查看当前报警、历史与统计，筛选、确认、定位趋势或导出记录。
 - **工程点位示波器**用标量点位绘制趋势，用数组点位显示录波。多路曲线可共用 Y 轴、偏移叠加或自动分轨，双光标按通道读数，通道样式与视图可随工程保存。
 - **小屏显示**在页面空间不足时提供滚动，主页优先保留主回路图的显示空间。悬停可读被省略的长标题和状态文字，按 `F11` 切换全屏，按 `Esc` 退出。
 
-## 外接 SIGLENT 示波器
+## 外接示波器
 
-当前支持通过以太网预览 **SIGLENT SDS3034X HD** 的单通道电压波形。
+通过仪器的原始 TCP SCPI 接口预览一路模拟电压波形。当前源码可自动识别以下系列中的已登记型号。v1.28.0 发行包支持 SIGLENT SDS3034X HD。
+
+| 厂商 | 适配范围 |
+| --- | --- |
+| SIGLENT | SDS3000X HD |
+| Teledyne Test Tools | T3DSO3024HD 的 CH1 |
+| RIGOL | DS1000Z、MSO1000Z、DS1000Z-E、DHO800 / DHO900 |
+| Keysight / Agilent | InfiniiVision 2000 X、3000 X、3000T X、4000 X、6000 X |
+| Tektronix | DPO3034、MDO3000、MDO4000/B/C、MSO4000B、DPO4000B |
+| Rohde & Schwarz | RTB2002、RTB2004 |
 
 1. 打开「工具 → 观察 → 外接示波器」，或在「示波器」页顶部切换到「外接示波器」数据源。
-2. 输入仪器 IP 或主机名和 SCPI 端口（默认 `5025`），点「读取设备信息」。识别为受支持型号后可选择「打开厂家面板」，在浏览器中查看仪器网页。
-3. 在仪器上选择 **Y-T** 模式，关闭分段采集，开启以 **V** 为单位的模拟通道。回到 VVPhmi 选择 **CH1–CH4** 中的一路，点「读取单帧」。
+2. 输入仪器 IP 或主机名和实际 SCPI 端口，点「读取设备信息」。端口默认 `5025`。Tektronix 的 Socket Server 通常使用 `4000`，在仪器上选择 None 协议以读取二进制波形。
+3. 匹配后选择一个模拟通道并点「读取单帧」。仪器设为 **Y-T** 模式，关闭分段采集和峰值包络，通道单位设为 **V**。识别出厂家但未匹配型号时，按仪器手册选择已确认兼容的同厂家驱动，手选模式先开放 CH1。没有适配项时可从弹窗打开仓库反馈入口。 [联系作者](https://github.com/Artorias-Adon/VVVPrefect-elec-Tools/issues)
 4. 用滚轮缩放、中键拖动平移，用 A／B 光标测量相对触发时间、电压、时间差和电压差。长记录按固定间隔抽样预览，界面标出原始点数和抽样步长。
 
-仪器控制采集启停。VVPhmi 读取时临时调整波形传输设置，读完会尝试恢复。协议和界面测试使用合成波形，固件兼容性、实机标定和断线后的设置恢复仍需在仪器上确认。[SIGLENT SDS3000X HD 编程指南](https://www.siglent.com/sds3000x-hd-programming-guide/)
+仪器控制采集启停。VVPhmi 临时调整波形传输设置，读完尝试恢复。不同系列读取屏幕数据、记录开头或抽样数据。新增适配使用合成波形测试，实际固件、标定和设置恢复仍需实机确认。
+
+编程参考见各厂商手册。 [SIGLENT](https://www.siglent.com/sds3000x-hd-programming-guide/) · [RIGOL](https://rigoltechnologies.com/manual-downloads/) · [Keysight](https://www.keysight.com/us/en/assets/9023-40024/miscellaneous/3kT_X-Series_prog_guide.pdf) · [Tektronix DPO3000](https://download.tek.com/manual/MSO3000-and-DPO3000-Programmer-Manual.pdf) · [Tektronix MDO／DPO4000B](https://www.tek.com/en/oscilloscope/mso4000-dpo4000-manual/mdo4000c-mdo4000b-mdo4000-mso4000b-dpo4000b-and-mdo3000-0) · [Rohde & Schwarz](https://www.rohde-schwarz.com/nl/manual/rs-rtb2-rs-rtb2000-user-manual_78701-402707.html)
 
 ## 从源码运行
 

@@ -15,14 +15,20 @@ MIME 里只放工具名（字符串），不跨进程，所以不用担心序列
 
 from __future__ import annotations
 
-from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QDrag
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QListWidgetItem,
     QPushButton,
+    QSizePolicy,
+    QStyle,
+    QStyleOptionButton,
+    QStylePainter,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
@@ -126,6 +132,86 @@ def install_page_grip(window: QWidget, tool_name: str, *, on_pin=None) -> ToolPa
     return grip
 
 
+class _SourceButton(QPushButton):
+    def paintEvent(self, event) -> None:
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        painter = QStylePainter(self)
+        text_rect = self.style().subElementRect(QStyle.SE_PushButtonContents, option, self)
+        option.text = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, text_rect.width())
+        painter.drawControl(QStyle.CE_PushButton, option)
+
+
+class SourceNavEntry(QWidget):
+    """One sidebar row with compact links to a page's data sources."""
+
+    activated = Signal()
+    sourceSelected = Signal(str)
+
+    def __init__(self, item: QListWidgetItem, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._item = item
+        self.setObjectName("sourceNavEntry")
+        self.setAttribute(Qt.WA_StyledBackground)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.title = QPushButton(item.text())
+        self.title.setObjectName("sourceNavTitle")
+        self.title.setCheckable(True)
+        self.title.clicked.connect(self.activated)
+        layout.addWidget(self.title)
+        self.buttons: dict[str, QPushButton] = {}
+        self.ensurePolished()
+        self._update_height()
+
+    def set_sources(self, choices: tuple[tuple[str, str], ...]) -> None:
+        if choices == tuple((key, button.text()) for key, button in self.buttons.items()):
+            return
+        layout = self.layout()
+        for button in self.buttons.values():
+            layout.removeWidget(button)
+            button.hide()
+            button.deleteLater()
+        self.buttons.clear()
+        for source, label in choices:
+            button = _SourceButton(label)
+            button.setObjectName("sourceNavOption")
+            button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            button.setCheckable(True)
+            button.setToolTip(label)
+            button.setAccessibleName(label)
+            button.clicked.connect(lambda _checked, key=source: self.sourceSelected.emit(key))
+            self.buttons[source] = button
+            layout.addWidget(button)
+            button.show()
+        self._update_height()
+
+    def set_selection(self, active: bool, source: str | None = None) -> None:
+        self.title.setChecked(active)
+        for key, button in self.buttons.items():
+            button.setChecked(active and key == source)
+
+    def _update_height(self) -> None:
+        size = QSize(0, self.sizeHint().height())
+        if self._item.sizeHint() != size:
+            self._item.setSizeHint(size)
+
+    def event(self, event) -> bool:
+        handled = super().event(event)
+        if event.type() == QEvent.LayoutRequest:
+            self._update_height()
+        return handled
+
+
+class _NavItemDelegate(QStyledItemDelegate):
+    def updateEditorGeometry(self, editor, option, index) -> None:
+        if isinstance(editor, SourceNavEntry):
+            editor.setGeometry(option.rect)
+        else:
+            super().updateEditorGeometry(editor, option, index)
+
+
 class NavList(QListWidget):
     """左侧导航栏：除点选页面外，还接受把工具拖进来钉成页面。"""
 
@@ -134,6 +220,9 @@ class NavList(QListWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setItemDelegate(_NavItemDelegate(self))
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.setAcceptDrops(True)
         self.setDragDropMode(QListWidget.DropOnly)
         self._highlight = False

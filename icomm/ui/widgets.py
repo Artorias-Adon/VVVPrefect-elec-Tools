@@ -144,7 +144,7 @@ class ValueCard(PointWidget):
 
     writeRequested = Signal(str, object)
 
-    def __init__(self, pid: str, point, parent: QWidget | None = None) -> None:
+    def __init__(self, pid: str, point, parent: QWidget | None = None, *, read_only: bool = False) -> None:
         super().__init__(pid, point, parent)
         self._quality = "bad"
         self.setObjectName("valueCard")
@@ -196,7 +196,7 @@ class ValueCard(PointWidget):
         self._code_value = None
         self._code_headline = ""
 
-        commands = point.command_items()
+        commands = [] if read_only else point.command_items()
         #: 拖动滑块调参数（只有"可写 + 配了上下限 + 不是命令/位/状态码"的点位才有）
         self.write_slider: QSlider | None = None
         self.slider_value_label: QLabel | None = None
@@ -211,7 +211,7 @@ class ValueCard(PointWidget):
 
         if commands:
             self._build_command_buttons(root, commands)
-        elif point.writable:
+        elif point.writable and not read_only:
             row = QHBoxLayout()
             row.setSpacing(6)
             self.write_box = QDoubleSpinBox()
@@ -823,6 +823,29 @@ class LampWidget(PointWidget):
             Qt.AlignHCenter | Qt.AlignTop,
             self.point.title,
         )
+
+
+def make_point_widget(pid: str, point, *, palette_index: int | None = None,
+                      read_only: bool = False) -> PointWidget:
+    """Use the configured display type wherever a live point is shown."""
+    if point.is_array or point.display == "wave":
+        return WaveCard(pid, point, palette_index=palette_index)
+    if point.display == "gauge":
+        return GaugeWidget(pid, point)
+    if point.display == "lamp":
+        return LampWidget(pid, point)
+    return ValueCard(pid, point, read_only=read_only)
+
+
+def point_device_heading(name: str, parent: QWidget) -> QLabel:
+    heading = QLabel(parent)
+    heading.setTextFormat(Qt.PlainText)
+    heading.setText(name)
+    heading.setStyleSheet(
+        f"color: {theme.TEXT}; background: {theme.BG_PANEL}; font-weight: bold;"
+        f"border-left: 3px solid {theme.ACCENT}; padding: 6px 10px;"
+    )
+    return heading
 
 
 class TrendChart(QWidget):

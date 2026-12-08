@@ -960,6 +960,34 @@ QListWidget#nav::item:selected {{
 }}
 QListWidget#nav::item:hover {{ color: {text}; }}
 
+QWidget#sourceNavEntry {{ background: {bg_panel}; }}
+QFrame#watchCardSelection[selected="true"] {{
+    border: 1px solid {accent};
+    border-radius: 8px;
+}}
+QPushButton#sourceNavTitle, QPushButton#sourceNavOption {{
+    background: {bg_panel};
+    color: {text_dim};
+    text-align: left;
+    border: none;
+    border-left: 3px solid transparent;
+    border-radius: 0;
+}}
+QPushButton#sourceNavTitle {{ padding: {nav_item_v}px {nav_item_h}px; }}
+QPushButton#sourceNavOption {{
+    padding: {source_nav_sub_v}px {nav_item_h}px {source_nav_sub_v}px {source_nav_sub_indent}px;
+}}
+QPushButton#sourceNavTitle:checked, QPushButton#sourceNavOption:checked {{
+    background: {bg_card};
+    color: {text};
+    border-left-color: {accent};
+}}
+QPushButton#sourceNavTitle:hover, QPushButton#sourceNavOption:hover,
+QPushButton#sourceNavTitle:focus, QPushButton#sourceNavOption:focus {{
+    background: {button_hover};
+    color: {text};
+}}
+
 QPushButton {{
     background: {bg_card};
     border: 1px solid {border};
@@ -1163,6 +1191,8 @@ def build_stylesheet(appearance: Appearance) -> str:
         nav_top=appearance.px(8),
         nav_item_v=appearance.px(11),
         nav_item_h=appearance.px(16),
+        source_nav_sub_v=appearance.px(4),
+        source_nav_sub_indent=appearance.px(30),
         btn_v=appearance.px(6),
         btn_h=appearance.px(14),
         key_v=appearance.px(10),

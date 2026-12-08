@@ -10,6 +10,8 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -19,21 +21,28 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...external_scope import Frame, read_frame, read_identity
+from ...external_scope import Frame, Identity, SCOPE_PROFILES, UnsupportedScope, match_profile, read_frame, read_identity
 from ..scope_canvas import DIV_X, ScopeCanvas, ScopeChannel, format_seconds
 
 
-def _read_scope(results: Queue, host: str, port: int, channel: int | None) -> None:
+def _read_scope(results: Queue, host: str, port: int, channel: int | None,
+                profile_key: str | None, expected_identity: Identity | None) -> None:
     """后台线程只访问仪器和结果队列，窗口关闭时也不会回调 Qt 控件。"""
     try:
         if channel is None:
             results.put((None, read_identity(host, port=port), None, ""))
         else:
-            frame = read_frame(host, channel, port=port)
+            frame = read_frame(host, channel, port=port, profile_key=profile_key,
+                               expected_identity=expected_identity)
             extrema = (min(frame.samples), max(frame.samples))
             results.put((frame, frame.identity, extrema, ""))
+    except UnsupportedScope as exc:
+        results.put((None, exc.identity, None, ""))
     except Exception as exc:
         results.put((None, None, None, str(exc) or type(exc).__name__))
+
+
+_AUTHOR_URL = "https://github.com/Artorias-Adon/VVVPrefect-elec-Tools/issues"
 
 
 class ExternalScopePane(QWidget):
@@ -41,6 +50,9 @@ class ExternalScopePane(QWidget):
         super().__init__(parent)
         self._request: tuple[Queue, str, int, int | None] | None = None
         self._supported: bool | None = None
+        self._identity: Identity | None = None
+        self._manual_profile: str | None = None
+        self._profile_dialog: QDialog | None = None
         self._frame: Frame | None = None
         self._web_url = QUrl()
         self._poll = QTimer(self)
@@ -63,6 +75,7 @@ class ExternalScopePane(QWidget):
         self.port_spin.setAccessibleName("SCPI 端口")
         self.port_spin.setRange(1, 65535)
         self.port_spin.setValue(5025)
+        self.port_spin.setToolTip("填写仪器的原始 TCP SCPI 端口。常见为 5025，Tektronix MDO 默认 4000。")
         connection.addWidget(QLabel("端口"))
         connection.addWidget(self.port_spin)
         self.identify_button = QPushButton("读取设备信息")
@@ -74,6 +87,10 @@ class ExternalScopePane(QWidget):
         self.web_button.setToolTip("在系统浏览器中打开已识别仪器的网页控制面板")
         self.web_button.clicked.connect(self._open_web)
         connection.addWidget(self.web_button)
+        self.profile_button = QPushButton("选择型号")
+        self.profile_button.setObjectName("externalScopeChooseModel")
+        self.profile_button.clicked.connect(self._choose_profile)
+        connection.addWidget(self.profile_button)
 
         actions = QHBoxLayout()
         root.addLayout(actions)
@@ -129,14 +146,33 @@ class ExternalScopePane(QWidget):
 
     def _endpoint_changed(self) -> None:
         self._clear_identity()
+        self._set_channels((1, 2, 3, 4))
         self._channel_changed()
         self._sync_buttons()
 
     def _clear_identity(self) -> None:
+        if self._profile_dialog is not None:
+            self._profile_dialog.reject()
+        self._identity = None
+        self._manual_profile = None
         self._supported = None
         self._web_url = QUrl()
         self.identity_label.setText("")
         self.identity_label.hide()
+
+    def _set_channels(self, channels: tuple[int, ...]) -> None:
+        if channels == tuple(self.channel_combo.itemData(i) for i in range(self.channel_combo.count())):
+            return
+        current = self.channel_combo.currentData()
+        blocked = self.channel_combo.blockSignals(True)
+        try:
+            self.channel_combo.clear()
+            for channel in channels:
+                self.channel_combo.addItem(f"CH{channel}", channel)
+            if current in channels:
+                self.channel_combo.setCurrentIndex(self.channel_combo.findData(current))
+        finally:
+            self.channel_combo.blockSignals(blocked)
 
     def _channel_changed(self) -> None:
         self._clear_frame()
@@ -159,6 +195,9 @@ class ExternalScopePane(QWidget):
         self.identify_button.setEnabled(ready)
         self.read_button.setEnabled(ready and self._supported is not False)
         self.web_button.setEnabled(ready and bool(self._web_url.host()))
+        manual = self._identity is not None and match_profile(self._identity) is None
+        self.profile_button.setVisible(manual)
+        self.profile_button.setEnabled(manual and ready)
 
     def _start_request(self, channel: int | None) -> None:
         host = self.host_edit.text().strip()
@@ -170,7 +209,8 @@ class ExternalScopePane(QWidget):
         self._request = (results, host, port, channel)
         self._sync_buttons()
         # 关闭窗口后允许在途事务完成，给驱动机会恢复临时传输设置。
-        Thread(target=_read_scope, args=(results, host, port, channel), daemon=False).start()
+        Thread(target=_read_scope, args=(results, host, port, channel, self._manual_profile, self._identity),
+               daemon=False).start()
         self._poll.start()
 
     def _finish_request(self) -> None:
@@ -189,11 +229,19 @@ class ExternalScopePane(QWidget):
             self._sync_buttons()
             return
         if error:
-            self._clear_identity()
+            if channel is None:
+                self._clear_identity()
             retained = "（仍显示上次成功读取的波形）" if self.canvas.channels else ""
-            self.status_label.setText(f"读取失败：{error}{retained}")
+            hint = "。请核对连接地址和仪器的 SCPI 端口。" if channel is None else ""
+            self.status_label.setText(f"读取失败：{error}{retained}{hint}")
         else:
-            self._supported = identity.supported
+            if identity != self._identity:
+                self._manual_profile = None
+            self._identity = identity
+            profile = match_profile(identity, self._manual_profile)
+            self._supported = profile is not None
+            if profile is not None:
+                self._set_channels(profile.channels(identity))
             if self._frame is not None:
                 previous = self._frame.identity
                 if (previous.manufacturer, previous.model, previous.serial) != (
@@ -216,9 +264,65 @@ class ExternalScopePane(QWidget):
             if frame is not None:
                 self._set_frame(frame, extrema)
                 self.status_label.setText(f"已读取 CH{frame.channel} 单帧。")
+            elif profile is not None:
+                self.status_label.setText(f"设备已识别。波形驱动：{profile.label}。")
             else:
-                self.status_label.setText("设备已识别。" if identity.supported else "已识别设备，当前型号不支持波形读取。")
+                self.status_label.setText("设备已识别，当前型号尚未匹配波形驱动。")
+                self._choose_profile()
         self._sync_buttons()
+
+    def _choose_profile(self) -> None:
+        identity = self._identity
+        if self._profile_dialog is not None or identity is None or match_profile(identity) is not None:
+            return
+        choices = [profile for profile in SCOPE_PROFILES if profile.accepts_vendor(identity)]
+        dialog = QDialog(self)
+        dialog.setObjectName("externalScopeProfileDialog")
+        dialog.setWindowTitle("选择示波器型号")
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        layout = QVBoxLayout(dialog)
+        message = QLabel(
+            f"检测到 {identity.manufacturer} {identity.model}。\n"
+            "仅在编程手册确认协议兼容时选择以下型号系列。列表没有合适的型号时，可联系作者。"
+        )
+        message.setTextFormat(Qt.PlainText)
+        message.setWordWrap(True)
+        layout.addWidget(message)
+
+        models = QComboBox()
+        models.setObjectName("externalScopeProfileChoices")
+        models.addItem("未找到兼容型号", None)
+        for profile in choices:
+            models.addItem(profile.label, profile.key)
+        layout.addWidget(models)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        ok = buttons.button(QDialogButtonBox.Ok)
+        ok.setText("试用所选驱动")
+        ok.setEnabled(False)
+        models.currentIndexChanged.connect(lambda: ok.setEnabled(models.currentData() is not None))
+        contact = buttons.addButton("联系作者", QDialogButtonBox.ActionRole)
+        contact.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(_AUTHOR_URL)))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def finished(result):
+            self._profile_dialog = None
+            if result != QDialog.Accepted or self._identity != identity:
+                return
+            selected = match_profile(identity, models.currentData())
+            if selected is not None:
+                self._manual_profile = selected.key
+                self._supported = True
+                self._set_channels(selected.channels(identity))
+                self._clear_frame()
+                self.status_label.setText(f"已手动选择 {selected.label}。请读取单帧并核对标定。")
+                self._sync_buttons()
+
+        self._profile_dialog = dialog
+        dialog.finished.connect(finished)
+        dialog.open()
 
     def _open_web(self) -> None:
         if self.web_button.isEnabled() and not QDesktopServices.openUrl(self._web_url):
@@ -264,7 +368,11 @@ class ExternalScopePane(QWidget):
         def fmt(seconds: float) -> str:
             return format_seconds(seconds, min(dt, span / DIV_X) if span else dt)
 
-        preview = f"　原始 {frame.source_points:,} 点，每 {frame.stride} 点取 1 点" if frame.stride > 1 else ""
+        preview = ""
+        if frame.stride > 1:
+            preview = f"　原始 {frame.source_points:,} 点，每 {frame.stride} 点取 1 点"
+        elif frame.source_points > len(channel.values):
+            preview = f"　原始 {frame.source_points:,} 点，当前预览记录开头"
         self.frame_label.setText(
             f"{channel.name}　{len(channel.values):,} 点　采样间隔 {fmt(dt)}　"
             f"首点 {fmt(frame.start_time_s)}　时基 {fmt(span / DIV_X) if span else '—'}/格　相对触发时间"
@@ -286,3 +394,5 @@ class ExternalScopePane(QWidget):
     def shutdown(self) -> None:
         self._poll.stop()
         self._request = None
+        if self._profile_dialog is not None:
+            self._profile_dialog.reject()
