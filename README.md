@@ -4,7 +4,7 @@ VVPhmi 是面向电气设备联调和运行监视的开源上位机。按「通�
 
 ## 下载与启动
 
-最新正式发行版为 **v1.28.0**。在 GitHub 最新正式发行的 Assets 中按平台选包。[下载](https://github.com/Artorias-Adon/VVVPrefect-elec-Tools/releases/latest)
+**v1.29.0** 扩展外接示波器型号适配，加入 Tektronix DPO3034 自动识别，并改善运行监视与观察收藏栏。可在 GitHub 按平台下载。[下载 v1.29.0](https://github.com/Artorias-Adon/VVVPrefect-elec-Tools/releases/tag/v1.29.0)
 
 | 平台 | 安装与启动 |
 | --- | --- |
@@ -43,7 +43,7 @@ macOS 安装说明随镜像提供，也可在仓库查看。[macOS 安装说明]
 
 ## 外接示波器
 
-通过仪器的原始 TCP SCPI 接口预览一路模拟电压波形。当前源码可自动识别以下系列中的已登记型号。v1.28.0 发行包支持 SIGLENT SDS3034X HD。
+通过仪器的原始 TCP SCPI 接口预览一路模拟电压波形。可自动识别以下系列中的已登记型号。
 
 | 厂商 | 适配范围 |
 | --- | --- |
