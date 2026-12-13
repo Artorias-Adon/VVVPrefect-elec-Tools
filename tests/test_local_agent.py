@@ -18,6 +18,7 @@ import uuid
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QEventLoop, QProcess, QTimer
 from PySide6.QtNetwork import QLocalSocket
 from PySide6.QtWidgets import QApplication
 
@@ -88,7 +89,38 @@ class LocalAgentTest(unittest.TestCase):
         self.assertEqual(self.call(), {"id": "一", "ok": True, "result": "好", "version": 1})
         self.assertEqual(self.calls, [(threading.get_ident(), _PING)])
         self.respond = lambda _: {"id": "一", "ok": True, "version": 1, "result": "测" * 500000}
-        self.assertEqual(len(self.call()["result"]), 500000)
+        # 与实际 CLI 一样分进程收发。让 Qt 连续处理套接字分片，避免轮询等待累积到请求期限。
+        script = """
+import sys
+from PySide6.QtCore import QCoreApplication
+from icomm.api.local_agent import send_request
+app = QCoreApplication([])
+reply = send_request({"method": "api.ping", "id": "一"}, sys.argv[1], timeout_ms=3000)
+if reply != {"id": "一", "ok": True, "version": 1, "result": "测" * 500000}:
+    raise AssertionError("Unexpected or incomplete large reply")
+"""
+        loop = QEventLoop()
+        client = QProcess()
+        client.setWorkingDirectory(str(Path(__file__).resolve().parents[1]))
+        client.finished.connect(loop.quit)
+        client.errorOccurred.connect(loop.quit)
+        watchdog = QTimer(loop)
+        watchdog.setSingleShot(True)
+        watchdog.timeout.connect(loop.quit)
+        watchdog.start(15000)  # 包括解释器与 Qt 初始化，单次请求仍限 3000 ms。
+        client.start(sys.executable, ["-B", "-c", script, self.name])
+        try:
+            loop.exec()
+            self.assertTrue(watchdog.isActive(), "独立客户端进程超时")
+            self.assertEqual(client.state(), QProcess.ProcessState.NotRunning, client.errorString())
+            self.assertEqual(client.exitStatus(), QProcess.ExitStatus.NormalExit, client.errorString())
+            self.assertEqual(client.exitCode(), 0, bytes(client.readAllStandardError()).decode(errors="replace"))
+        finally:
+            watchdog.stop()
+            if client.state() != QProcess.ProcessState.NotRunning:
+                client.kill()
+                client.waitForFinished(5000)
+        self.assertEqual(self.calls, [(threading.get_ident(), _PING)] * 2)
         self.respond = lambda _: {"ok": True, "result": "x" * ipc._RESPONSE_LIMIT}
         self.assertIn("4 MiB", self.call()["error"]["message"])
 
