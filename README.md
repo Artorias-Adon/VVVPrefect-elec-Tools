@@ -2,6 +2,8 @@
 
 VVPhmi 是面向电气设备联调和运行监视的开源上位机。按「通道 → 设备 → 点位」配置通信与参数表，采集 PLC、DSP 和仪表的数据，查看实时值、历史趋势、报警和波形。
 
+下一代工作台 [VVPulse](https://github.com/Artorias-Adon/VVPulse) 正在独立开发。现有工程和设备联调请继续使用下方的 VVPhmi 稳定版。
+
 ## 下载与启动
 
 **v1.30.0** 新增外部协议驱动和本机 AI Agent 接口，改进运行监视、波形显示、启动与内置仿真。[下载 v1.30.0](https://github.com/Artorias-Adon/VVVPrefect-elec-Tools/releases/tag/v1.30.0)
