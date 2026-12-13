@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import pathlib
+import runpy
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -77,6 +79,21 @@ class SpinFieldWidthTest(unittest.TestCase):
         box.resize(220, 32)
         _app.processEvents()
         self.assertGreater(box.lineEdit().width(), 0.8 * box.width())
+
+    def test_background_module_load_keeps_resize_filter_on_gui_thread(self) -> None:
+        # 测试进程已在主线程导入 spin。单独执行一次模块，复现启动线程首次加载。
+        source = pathlib.Path(__file__).resolve().parents[1] / "icomm" / "ui" / "spin.py"
+        with ThreadPoolExecutor(1) as loader:
+            helper = loader.submit(runpy.run_path, str(source)).result()["no_arrows"]
+        box = QSpinBox()
+        self.addCleanup(box.deleteLater)
+        box.resize(100, 32)
+        helper(box)
+        box.show()
+        box.resize(320, 32)
+        _app.processEvents()
+        # 原生样式有时会自行撑开实际宽度，最小宽度才能证明过滤器确实收到了事件。
+        self.assertGreater(box.lineEdit().minimumWidth(), 0.8 * box.width())
 
     def test_survives_stylesheet_reapply(self) -> None:
         """换主题（重新套样式）之后不能又塌回去。"""

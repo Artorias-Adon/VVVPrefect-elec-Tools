@@ -216,8 +216,8 @@ class KeypadDockTest(unittest.TestCase):
         engine = mock.Mock()
         engine.running = True
         engine.write.return_value = (True, "")
-        self.window.engine = engine
-        with mock.patch("threading.Thread") as thread_cls:
+        # 仅在点击时替换引擎。关窗后的 Qt 刷新仍可能访问读数和在线设备数。
+        with mock.patch.object(self.window, "engine", engine), mock.patch("threading.Thread") as thread_cls:
             start.click()
         thread_cls.assert_called_once()
         pid, value = thread_cls.call_args.kwargs["args"]

@@ -34,16 +34,15 @@ class _FieldWidthKeeper(QObject):
         return False
 
 
-_keeper = _FieldWidthKeeper()
-
-
 def no_arrows(box: QAbstractSpinBox) -> QAbstractSpinBox:
     """隐藏数字框的上下箭头，同时保证数字仍然看得见。
 
     返回传入的控件，方便顺手链式调用。所有想"不要箭头"的地方都走这里。
     """
     box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-    box.installEventFilter(_keeper)
+    # 模块可能由启动线程预加载，过滤器必须在界面线程创建并与数字框同寿命。
+    if box.findChild(_FieldWidthKeeper) is None:
+        box.installEventFilter(_FieldWidthKeeper(box))
     inner = box.lineEdit()
     if inner is not None:
         inner.setMinimumWidth(max(16, box.width() - 2 * _SIDE_GAP))

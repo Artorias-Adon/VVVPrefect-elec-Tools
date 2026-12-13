@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field, fields
+from ipaddress import ip_address
 from typing import Any
 
 #: 配置文件相对程序目录的位置
@@ -28,6 +30,38 @@ LEGACY_SETTINGS_RELATIVE = os.path.join("data", "settings.json")
 #: 持续发送周期允许的范围（毫秒）。下限取 50ms，低于这个值在 Modbus 上也发不出来。
 PERIODIC_MIN_MS = 50
 PERIODIC_MAX_MS = 3_600_000
+
+
+def startup_scope_address(value: Any) -> str:
+    """只校验主机名或 IP，不解析 DNS，也不从 URL 猜测连接目标。"""
+    if not isinstance(value, str):
+        return ""
+    host = value.strip()
+    if not host or len(host) > 254 or not re.fullmatch(r"[a-zA-Z0-9.:-]+", host):
+        return ""
+    try:
+        return str(ip_address(host))
+    except ValueError:
+        pass
+    # 排除无效 IPv4 和系统可能解释为缩写或十六进制 IP 的地址。
+    name = host.removesuffix(".")
+    parts = name.split(".")
+    if len(name) > 253 or all(re.fullmatch(r"0[xX][a-fA-F0-9]+|[0-9]+", part) for part in parts):
+        return ""
+    label = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+    return host if all(re.fullmatch(label, part) for part in parts) else ""
+
+
+def _valid_scope_port(port: Any) -> bool:
+    return type(port) is int and 1 <= port <= 65535
+
+
+def startup_scope_endpoint(host: Any, port: Any) -> tuple[str, int] | None:
+    """自动识别必须有有效的主机与 TCP 端口，不向推测的目标发起连接。"""
+    address = startup_scope_address(host)
+    if not address or not _valid_scope_port(port):
+        return None
+    return address, port
 
 
 @dataclass
@@ -67,6 +101,14 @@ class AppSettings:
     # ---- 启动行为 ----
     #: 首启载入哪个内置示例（留空则用第一个示例）
     default_sample: str = ""
+    #: 首次播放记录属于当前软件设置文件，不随工程切换而重置。
+    startup_animation: str = "first"
+    startup_animation_seen: bool = False
+    startup_animation_style: str = "aurora"
+    preload_project_drivers: bool = False
+    auto_identify_scope: bool = False
+    startup_scope_host: str = ""
+    startup_scope_port: int = 5025
     #: 启动后自动拉起内置仿真器（装在现场的机器应关掉）
     auto_start_simulator: bool = False
     #: 启动后自动开始采集
@@ -158,10 +200,12 @@ class AppSettings:
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "AppSettings":
         """按字段名过滤后构造，忽略多余键以兼容旧版配置文件。"""
-        if not data:
+        if not isinstance(data, dict) or not data:
             return cls()
         allowed = {f.name for f in fields(cls)}
         known = {k: v for k, v in data.items() if k in allowed}
+        if "startup_scope_port" not in data:
+            known["auto_identify_scope"] = False
         # 老版本只有"启动时清理"一个开关，搬到新的自动清理开关上（老用户的选择不丢）
         if "purge_on_start" in data and "archive_auto_purge" not in data:
             known["archive_auto_purge"] = bool(data["purge_on_start"])
@@ -215,6 +259,20 @@ class AppSettings:
             self.window_geometry = ""
         self.remember_window = bool(self.remember_window)
         self.fullscreen = bool(self.fullscreen)
+        if self.startup_animation not in ("first", "always", "never"):
+            self.startup_animation = "first"
+        if self.startup_animation_style not in ("aurora", "pulse"):
+            self.startup_animation_style = "aurora"
+        # 任务必须由 JSON 布尔值 true 显式开启，不能把 "false" 等非空字符串当成授权。
+        self.startup_animation_seen = self.startup_animation_seen is True
+        self.preload_project_drivers = self.preload_project_drivers is True
+        self.auto_start_simulator = self.auto_start_simulator is True
+        self.auto_start_engine = self.auto_start_engine is True
+        self.startup_scope_host = startup_scope_address(self.startup_scope_host)
+        if not _valid_scope_port(self.startup_scope_port):
+            self.startup_scope_port = 5025
+            self.auto_identify_scope = False
+        self.auto_identify_scope = self.auto_identify_scope is True and bool(self.startup_scope_host)
         # panel_points: 设备名 -> [点号]，顺手清掉不合形状的内容
         if not isinstance(self.panel_points, dict):
             self.panel_points = {}

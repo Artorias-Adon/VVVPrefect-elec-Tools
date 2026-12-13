@@ -113,18 +113,19 @@ class ReleaseZipTest(unittest.TestCase):
                 handle.write("x")
             with open(os.path.join(internal, "lib.dll"), "w", encoding="utf-8") as handle:
                 handle.write("x")
+            for dirname, filename in (
+                ("driver-plugins", "demo.py"), ("VVPproject", "project.json"), ("reports", "example.csv")
+            ):
+                os.mkdir(os.path.join(dist, dirname))
+                with open(os.path.join(dist, dirname, filename), "w", encoding="utf-8") as handle:
+                    handle.write("x")
             target = os.path.join(tmp, "out.zip")
             count, dropped = make_release_zip.make_zip(dist, target)
 
             with zipfile.ZipFile(target) as archive:
                 names = set(archive.namelist())
-            self.assertIn("VVPhmi.exe", names)
-            self.assertIn("_internal/lib.dll", names)
-            self.assertNotIn("settings.json", names, "本机偏好不能发出去")
-            self.assertNotIn("run.log", names)
-            self.assertIn("settings.json", dropped)
-            self.assertIn("LICENSE", names, "GPL 要求再分发时带上许可文本")
-            self.assertIn("THIRD-PARTY-LICENSES.md", names)
+            self.assertEqual(names, {"VVPhmi.exe", "_internal/lib.dll", "LICENSE", "THIRD-PARTY-LICENSES.md"})
+            self.assertEqual(set(dropped), {"settings.json", "run.log", "driver-plugins", "VVPproject", "reports"})
             self.assertEqual(count, len(names))
 
 

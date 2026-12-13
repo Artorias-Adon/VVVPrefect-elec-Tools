@@ -12,7 +12,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from dataclasses import dataclass
+from inspect import isabstract
+from threading import RLock
 from typing import Any, Callable, Iterable
 
 from ..models import ChannelDef, DeviceDef, PointDef, default_channel_options
@@ -184,14 +187,36 @@ class ChannelDriver(ABC):
 # --------------------------------------------------------------- 驱动注册表
 
 _REGISTRY: dict[str, type[ChannelDriver]] = {}
+_REGISTRY_LOCK = RLock()
+_LOADING_PLUGIN = ContextVar("loading_driver_plugin", default=False)
 
 
 def register_driver(cls: type[ChannelDriver]) -> type[ChannelDriver]:
-    """类装饰器：把驱动注册进全局表。"""
-    if not cls.driver_name or cls.driver_name == "base":
-        raise ValueError(f"{cls.__name__} 必须声明 driver_name")
-    _REGISTRY[cls.driver_name] = cls
+    """内置驱动使用的类装饰器。外部驱动通过插件的 DRIVERS 声明。"""
+    _register_drivers((cls,))
     return cls
+
+
+def _register_drivers(
+    classes: Iterable[type[ChannelDriver]], before_commit: Callable[[], None] | None = None
+) -> tuple[str, ...]:
+    if _LOADING_PLUGIN.get():
+        raise ValueError("外部驱动请在 DRIVERS 中声明类")
+    additions = {}
+    with _REGISTRY_LOCK:
+        for cls in classes:
+            if not isinstance(cls, type) or not issubclass(cls, ChannelDriver) or isabstract(cls):
+                raise ValueError("驱动必须是完整实现 ChannelDriver 的类")
+            name = cls.driver_name
+            if not isinstance(name, str) or not name or name != name.strip() or name == "base":
+                raise ValueError(f"{cls.__name__} 必须声明有效的 driver_name")
+            if name in _REGISTRY or name in additions:
+                raise ValueError(f"驱动标识 '{name}' 已注册或重复声明")
+            additions[name] = cls
+        if before_commit is not None:
+            before_commit()
+        _REGISTRY.update(additions)
+    return tuple(additions)
 
 
 def driver_names() -> list[str]:
@@ -200,6 +225,13 @@ def driver_names() -> list[str]:
 
 def driver_class(name: str) -> type[ChannelDriver] | None:
     return _REGISTRY.get(name)
+
+
+def driver_option_schema(name: str, link: str) -> list[OptionField]:
+    cls = driver_class(name)
+    if cls is None or (cls.link_types and link not in cls.link_types):
+        return []
+    return list(cls.option_schema(link))
 
 
 def create_driver(channel: ChannelDef) -> ChannelDriver:
@@ -231,9 +263,7 @@ def default_options(driver_name: str, link: str) -> dict[str, Any]:
     优先用驱动自己声明的参数规格，这样新增驱动无需再改界面代码，
     切换驱动/链路时也能自动得到正确的参数集（不会残留上一套参数）。
     """
-    cls = _REGISTRY.get(driver_name)
-    if cls is not None:
-        schema = cls.option_schema(link)
-        if schema:
-            return {field.key: field.default for field in schema}
+    schema = driver_option_schema(driver_name, link)
+    if schema:
+        return {field.key: field.default for field in schema}
     return default_channel_options(link)

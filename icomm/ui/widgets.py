@@ -9,7 +9,7 @@ import math
 import time
 from collections import deque
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -30,8 +30,9 @@ from . import theme
 from .scope_canvas import curve_pen, point_curve_color
 
 
-def _quality_color(quality: str) -> str:
+def _quality_color(quality: str | None) -> str:
     return {
+        None: theme.TEXT_DIM,  # 尚未收到任何数据，与采集后的坏质量区分
         "good": theme.QUALITY_GOOD,
         "bad": theme.QUALITY_BAD,
         "stale": theme.QUALITY_STALE,
@@ -56,11 +57,15 @@ class ElidedLabel(QLabel):
     MIN_WIDTH = 48
 
     def __init__(
-        self, text: str = "", parent: QWidget | None = None, wrap: bool = False
+        self, text: str = "", parent: QWidget | None = None, wrap: bool = False,
+        *, elide: Qt.TextElideMode = Qt.ElideRight,
     ) -> None:
         super().__init__(parent)
         self._full_text = ""
         self._wrap = wrap
+        self._elide = elide
+        # 样式表带内边距时，QLabel 默认会再缩进半个字符，导致最后一位数字被裁。
+        self.setIndent(0)
         self.setWordWrap(wrap)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.setMinimumWidth(self.MIN_WIDTH)
@@ -83,13 +88,18 @@ class ElidedLabel(QLabel):
         super().resizeEvent(event)
         self._refresh()
 
+    def changeEvent(self, event) -> None:  # noqa: item2
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange) and hasattr(self, "_full_text"):
+            self._refresh()
+
     def _refresh(self) -> None:
         if self._wrap or not self._full_text:
             super().setText(self._full_text)
             return
         super().setText(
             self.fontMetrics().elidedText(
-                self._full_text, Qt.TextElideMode.ElideRight, max(self.width(), self.MIN_WIDTH)
+                self._full_text, self._elide, max(0, self.contentsRect().width())
             )
         )
 
@@ -105,7 +115,13 @@ class ElidedLabel(QLabel):
 
     def sizeHint(self):  # noqa: item2
         hint = super().sizeHint()
-        return hint.__class__(min(hint.width(), 320), hint.height())
+        width = hint.width()
+        if not self._wrap and self._full_text:
+            # 按完整文本请求空间，避免窄窗口放大后仍按省略文本分配宽度。
+            margins = self.contentsMargins()
+            text_width = self.fontMetrics().horizontalAdvance(self._full_text)
+            width = max(width, text_width + margins.left() + margins.right())
+        return hint.__class__(min(width, 320), hint.height())
 
 
 class PointWidget(QFrame):
@@ -146,7 +162,7 @@ class ValueCard(PointWidget):
 
     def __init__(self, pid: str, point, parent: QWidget | None = None, *, read_only: bool = False) -> None:
         super().__init__(pid, point, parent)
-        self._quality = "bad"
+        self._quality = None
         self.setObjectName("valueCard")
         self.setMinimumWidth(190)
         self.setStyleSheet(
@@ -159,7 +175,10 @@ class ValueCard(PointWidget):
         root.setSpacing(4)
 
         self.title_label = QLabel(point.title)
-        self.title_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 12px;")
+        self.title_label.setStyleSheet(f"color: {theme.TEXT_DIM};")
+        self.title_label.setToolTip(
+            f"{point.title} · {pid}\n{point.register} #{point.address} {point.path}\n{point.description}".strip()
+        )
         root.addWidget(self.title_label)
 
         value_row = QHBoxLayout()
@@ -170,16 +189,16 @@ class ValueCard(PointWidget):
         font.setPointSize(self._value_font_size)
         font.setBold(True)
         self.value_label.setFont(font)
-        value_row.addWidget(self.value_label)
+        value_row.addWidget(self.value_label, 0, Qt.AlignVCenter)
         self.unit_label = QLabel(point.unit or "")
         self.unit_label.setStyleSheet(f"color: {theme.TEXT_DIM};")
-        self.unit_label.setAlignment(Qt.AlignBottom | Qt.AlignLeft)
-        value_row.addWidget(self.unit_label)
+        value_row.addWidget(self.unit_label, 0, Qt.AlignVCenter)
         value_row.addStretch(1)
         root.addLayout(value_row)
 
         self.sub_label = QLabel(point.description or f"{point.register} #{point.address}")
-        self.sub_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        detail_size = max(10, theme.appearance().font_size - 2)
+        self.sub_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: {detail_size}px;")
         root.addWidget(self.sub_label)
 
         self.write_box: QDoubleSpinBox | None = None
@@ -501,6 +520,8 @@ class ValueCard(PointWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: item2
         super().resizeEvent(event)
+        if self._quality != "good":
+            return
         if self._bits_mode and self._bit_active is not None:
             self._set_bit_headline(self._bit_active)
             self.sub_label.setTextFormat(Qt.RichText)
@@ -521,7 +542,8 @@ class ValueCard(PointWidget):
             self.value_label.setStyleSheet(style)
 
     def set_value(self, value, quality: str = "good", error: str = "") -> None:
-        if self._quality != quality:
+        quality_changed = self._quality != quality
+        if quality_changed:
             self._quality = quality
             self.update()  # 卡片边框只反映通信质量，数值由子标签绘制。
         if quality == "good" and self._bits_mode:
@@ -541,27 +563,34 @@ class ValueCard(PointWidget):
 
         if quality == "good":
             text = format_value(value, self.point.decimals, self.point.display_base)
+            # 连续正常采样只改读数。工程、主题变化会重建卡片，异常恢复时重新设置说明和颜色。
+            if self.value_label.text() != text:
+                self.value_label.setText(text)
+            self._sync_slider(value)
+            if not quality_changed:
+                return
             color = theme.TEXT
             detail = self.point.description or f"{self.point.register} #{self.point.address}"
         else:
-            text = "--"
+            if self.value_label.text() != "--":
+                self.value_label.setText("--")
+            self._sync_slider(None)
             color = theme.QUALITY_BAD
             detail = error or "通信异常"
-        if self.value_label.text() != text:
-            self.value_label.setText(text)
+            if self._bits_mode or self._codes_mode:
+                self.setToolTip(detail)
         self._set_value_color(color)
         if self.sub_label.textFormat() != Qt.PlainText:
             self.sub_label.setTextFormat(Qt.PlainText)
         if self.sub_label.text() != detail:
             self.sub_label.setText(detail)
-        self._sync_slider(value if quality == "good" else None)
 
     def paintEvent(self, event) -> None:  # noqa: item2
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         color = _quality_color(self._quality)
-        if self._quality == "good":
+        if self._quality in (None, "good"):
             pen = QPen(QColor(theme.BORDER))
         else:
             pen = QPen(QColor(color), 2)
@@ -569,8 +598,9 @@ class ValueCard(PointWidget):
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
         # 左上角质量色块
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor(color)))
-        painter.drawRect(QRectF(1.5, 1.5, 3, 10))
+        if self._quality is not None:
+            painter.setBrush(QBrush(QColor(color)))
+            painter.drawRoundedRect(QRectF(1.5, 10, 3, 14), 1.5, 1.5)
 
 
 class WaveCard(PointWidget):
@@ -586,7 +616,7 @@ class WaveCard(PointWidget):
         super().__init__(pid, point, parent)
         self._palette_index = palette_index
         self._values: list[float] = []
-        self._quality = "bad"
+        self._quality = None
         self.setObjectName("waveCard")
         self.setMinimumSize(240, 132)
         self.setStyleSheet(
@@ -599,11 +629,11 @@ class WaveCard(PointWidget):
         root.setSpacing(2)
 
         self.title_label = QLabel(point.title)
-        self.title_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 12px;")
+        self.title_label.setStyleSheet(f"color: {theme.TEXT_DIM};")
         root.addWidget(self.title_label)
 
         self.info_label = QLabel("等待数据…")
-        self.info_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+        self.info_label.setStyleSheet(f"color: {theme.TEXT_DIM};")
         root.addWidget(self.info_label)
         root.addStretch(1)
 
@@ -637,8 +667,9 @@ class WaveCard(PointWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        border = QColor(theme.BORDER if self._quality == "good" else theme.QUALITY_BAD)
-        painter.setPen(QPen(border, 2 if self._quality != "good" else 1))
+        normal = self._quality in (None, "good")
+        border = QColor(theme.BORDER if normal else _quality_color(self._quality))
+        painter.setPen(QPen(border, 1 if normal else 2))
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
 
         area = QRectF(10, self.height() * 0.48, self.width() - 20, self.height() * 0.44)
@@ -670,8 +701,9 @@ class GaugeWidget(PointWidget):
         self.minimum = float(point.gauge_min)
         self.maximum = float(point.gauge_max) if point.gauge_max != point.gauge_min else 1.0
         self._value = None
-        self._quality = "bad"
+        self._quality = None
         self.setMinimumSize(180, 172)
+        self.setToolTip(f"{point.title} · {pid}\n{self.minimum:g} ~ {self.maximum:g} {point.unit}".strip())
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
 
     def set_value(self, value, quality: str = "good", error: str = "") -> None:
@@ -689,86 +721,57 @@ class GaugeWidget(PointWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        width = self.width()
-        height = self.height()
-        # 表盘中心放在偏下位置：240° 圆弧的缺口正好在正下方，用来放数值文字，
-        # 指针长度限制在 0.7r 以内就不会扫过文字。
-        center = QPointF(width / 2, height * 0.66)
-        radius = max(28.0, min(width / 2, height * 0.66) - 18)
+        width, height = self.width(), self.height()
+        normal = self._quality in (None, "good")
+        border = theme.BORDER if normal else _quality_color(self._quality)
+        painter.setPen(QPen(QColor(border), 1 if normal else 2))
+        painter.setBrush(QColor(theme.BG_CARD))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 6, 6)
 
-        start_angle = 210 * 16
-        span_angle = -240 * 16
-
-        # 底盘
-        painter.setPen(QPen(QColor(theme.BORDER), 10, Qt.SolidLine, Qt.RoundCap))
-        painter.drawArc(
-            QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2),
-            start_angle,
-            span_angle,
-        )
-
-        ratio = 0.0
+        # 为量程、标题各留一行，端点文字始终在卡片内。指针只标记圆环，不穿过读数。
+        font = self.font()
+        font.setPixelSize(max(10, theme.appearance().font_size - 2))
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        line = metrics.height()
+        radius = min(width / 2 - 15, (height - line - self.fontMetrics().height() - 32) / 1.5)
+        center = QPointF(width / 2, 14 + radius)
+        arc = QRectF(center.x() - radius, 14, 2 * radius, 2 * radius)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(theme.BORDER), 8, Qt.SolidLine, Qt.RoundCap))
+        painter.drawArc(arc, 210 * 16, -240 * 16)
         if self._value is not None and self.maximum != self.minimum:
             ratio = (self._value - self.minimum) / (self.maximum - self.minimum)
             ratio = max(0.0, min(1.0, ratio))
+            painter.setPen(QPen(QColor(theme.ACCENT), 8, Qt.SolidLine, Qt.RoundCap))
+            painter.drawArc(arc, 210 * 16, int(-240 * 16 * ratio))
+            angle = math.radians(210 - 240 * ratio)
+            direction = QPointF(math.cos(angle), -math.sin(angle))
+            painter.setPen(QPen(QColor(theme.TEXT), 3, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(center + direction * (radius - 9), center + direction * (radius + 4))
 
-        # 值弧
-        color = theme.ACCENT if self._quality == "good" else theme.QUALITY_BAD
-        painter.setPen(QPen(QColor(color), 10, Qt.SolidLine, Qt.RoundCap))
-        painter.drawArc(
-            QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2),
-            start_angle,
-            int(span_angle * ratio),
-        )
+        painter.setPen(QColor(theme.TEXT_DIM))
+        end_y = center.y() + radius / 2 + 7
+        for sign, value in ((-1, self.minimum), (1, self.maximum)):
+            label = f"{value:g}"
+            half = min(width / 4 - 6, metrics.horizontalAdvance(label) / 2 + 2)
+            x = center.x() + sign * min(radius * 0.866, width / 2 - half - 5)
+            painter.drawText(QRectF(x - half, end_y, 2 * half, line), Qt.AlignCenter, label)
+        title = f"{self.point.title}  {self.point.unit}".strip()
+        painter.setFont(self.font())
+        painter.drawText(QRectF(6, height - self.fontMetrics().height() - 6,
+                                width - 12, self.fontMetrics().height()), Qt.AlignCenter,
+                         self.fontMetrics().elidedText(title, Qt.ElideRight, width - 12))
 
-        # 指针
-        angle = math.radians(210 - 240 * ratio)
-        tip = QPointF(
-            center.x() + radius * 0.70 * math.cos(angle),
-            center.y() - radius * 0.70 * math.sin(angle),
-        )
-        painter.setPen(QPen(QColor(theme.TEXT), 2))
-        painter.drawLine(center, tip)
-
-        # 量程刻度：贴在圆弧两个端点下方
-        painter.setPen(QPen(QColor(theme.TEXT_DIM)))
-        font = QFont()
-        font.setPointSize(8)
-        font.setBold(False)
-        painter.setFont(font)
-        end_y = center.y() + radius * 0.5 + 2
-        painter.drawText(
-            QRectF(center.x() - radius * 0.866 - 22, end_y, 44, 14),
-            Qt.AlignCenter,
-            f"{self.minimum:g}",
-        )
-        painter.drawText(
-            QRectF(center.x() + radius * 0.866 - 22, end_y, 44, 14),
-            Qt.AlignCenter,
-            f"{self.maximum:g}",
-        )
-
-        # 数值与标题：放在圆弧缺口的中下部
-        text = (
-            format_value(self._value, self.point.decimals, self.point.display_base)
-            if self._value is not None
-            else "--"
-        )
-        font.setPointSize(16)
+        text = (format_value(self._value, self.point.decimals, self.point.display_base)
+                if self._value is not None else "--")
         font.setBold(True)
+        font.setPixelSize(theme.appearance().font_size + 10)
+        while font.pixelSize() > 11 and QFontMetrics(font).horizontalAdvance(text) > 2 * radius - 22:
+            font.setPixelSize(font.pixelSize() - 1)
         painter.setFont(font)
-        painter.setPen(QPen(QColor(theme.TEXT if self._value is not None else theme.QUALITY_BAD)))
-        painter.drawText(QRectF(0, center.y() + 2, width, 24), Qt.AlignCenter, text)
-
-        font.setPointSize(9)
-        font.setBold(False)
-        painter.setFont(font)
-        painter.setPen(QPen(QColor(theme.TEXT_DIM)))
-        painter.drawText(
-            QRectF(0, center.y() + 26, width, 16),
-            Qt.AlignCenter,
-            f"{self.point.title}  {self.point.unit}".strip(),
-        )
+        painter.setPen(QColor(theme.TEXT if self._value is not None else _quality_color(self._quality)))
+        painter.drawText(QRectF(6, center.y() - radius / 2, width - 12, radius), Qt.AlignCenter, text)
 
 
 class LampWidget(PointWidget):
@@ -777,7 +780,7 @@ class LampWidget(PointWidget):
     def __init__(self, pid: str, point, parent: QWidget | None = None) -> None:
         super().__init__(pid, point, parent)
         self._value = None
-        self._quality = "bad"
+        self._quality = None
         self.setMinimumSize(120, 84)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
 
@@ -796,7 +799,7 @@ class LampWidget(PointWidget):
         cy = diameter / 2 + 8
 
         if self._quality != "good":
-            color = QColor(theme.QUALITY_BAD)
+            color = QColor(_quality_color(self._quality))
         elif self._value:
             color = QColor(theme.ACCENT)
         else:
@@ -1018,27 +1021,39 @@ class StatusBadge(QWidget):
         self._connected = False
         self._error = ""
         self._state = "未启动"
-        self.setFixedHeight(24)
+        self.setMinimumHeight(24)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        self.setToolTip(f"{name}  {self._state}")
+
+    def sizeHint(self) -> QSize:
+        metrics = self.fontMetrics()
+        return QSize(metrics.horizontalAdvance(f"{self._name}  {self._state}") + 22,
+                     max(metrics.height(), 24))
+
+    def minimumSizeHint(self) -> QSize:
+        return self.sizeHint()
 
     def set_status(self, connected: bool, state: str, error: str = "") -> None:
+        if (connected, state, error) == (self._connected, self._state, self._error):
+            return
+        if state != self._state:
+            self.updateGeometry()
         self._connected = connected
         self._state = state
         self._error = error
-        self.setToolTip(error or state)
+        self.setToolTip(f"{self._name}  {error or state}")
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: item2
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        color = QColor(theme.ACCENT if self._connected else theme.QUALITY_BAD)
+        color = QColor(theme.QUALITY_GOOD if self._connected else
+                       theme.TEXT_DIM if self._state == "未启动" else theme.QUALITY_BAD)
         painter.setBrush(QBrush(color))
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(QPointF(8, self.height() / 2), 5, 5)
 
         painter.setPen(QPen(QColor(theme.TEXT)))
-        font = QFont()
-        font.setPointSize(9)
-        painter.setFont(font)
         painter.drawText(
             QRectF(20, 0, self.width() - 22, self.height()),
             Qt.AlignLeft | Qt.AlignVCenter,

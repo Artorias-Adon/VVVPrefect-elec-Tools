@@ -30,13 +30,12 @@ from PySide6.QtWidgets import (
 )
 
 from ...core import project as project_io
-from ...core.drivers import default_options, driver_catalog, driver_class
+from ...core.drivers import default_options, driver_catalog, driver_class, driver_option_schema
 from ...core.models import (
     ALARM_LEVELS,
     DISPLAY_BASES,
     DATA_TYPES,
     DISPLAY_TYPES,
-    LINK_TYPES,
     REGISTER_TYPES,
     WORD_ORDERS,
     ChannelDef,
@@ -46,6 +45,7 @@ from ...core.models import (
     normalize_base,
 )
 from .. import theme
+from ..option_fields import apply_option_edit, make_option_widget
 from ..widgets import ElidedLabel
 
 # 字段规格：(属性名, 中文标签, 控件类型, 额外参数)
@@ -107,7 +107,6 @@ ALARM_FIELDS = [
 ]
 
 CHOICE_SOURCES = {
-    "link": LINK_TYPES,
     "register": REGISTER_TYPES,
     "data_type": DATA_TYPES,
     "word_order": WORD_ORDERS,
@@ -521,21 +520,31 @@ class DevicesPage(QWidget):
                 "S7 是西门子地址（DB1.DBD8 / MW12 / M10.0）"
             )
             return edit
+        if kind == "link":
+            channel = self._current[2]
+            cls = driver_class(channel.driver)
+            combo = QComboBox()
+            for link in dict.fromkeys([*(cls.link_types if cls else ()), channel.link]):
+                combo.addItem(link, link)
+            combo.setCurrentIndex(combo.findData(value))
+            combo.currentIndexChanged.connect(self._on_link_changed)
+            return combo
         if kind in CHOICE_SOURCES:
             combo = QComboBox()
             for option in CHOICE_SOURCES[kind]:
                 combo.addItem(str(option), option)
             index = combo.findData(value)
             combo.setCurrentIndex(index if index >= 0 else 0)
-            if attr == "link":
-                combo.currentIndexChanged.connect(self._on_link_changed)
             return combo
         if kind == "driver":
             combo = QComboBox()
             for entry in driver_catalog():
                 combo.addItem(f"{entry['name']} — {entry['description'][:28]}", entry["name"])
             index = combo.findData(value)
-            combo.setCurrentIndex(index if index >= 0 else 0)
+            if index < 0:
+                combo.addItem(f"{value}（未安装）", value)
+                index = combo.count() - 1
+            combo.setCurrentIndex(index)
             combo.currentIndexChanged.connect(self._on_driver_changed)
             return combo
         if kind == "channel":
@@ -549,10 +558,7 @@ class DevicesPage(QWidget):
         return edit
 
     def _add_driver_options(self, channel: ChannelDef) -> None:
-        cls = driver_class(channel.driver)
-        if cls is None or not hasattr(cls, "option_schema"):
-            return
-        schema = cls.option_schema(channel.link)
+        schema = driver_option_schema(channel.driver, channel.link)
         if not schema:
             return
 
@@ -567,31 +573,7 @@ class DevicesPage(QWidget):
         self.form_layout.addWidget(heading)
 
         for field in schema:
-            current = channel.options.get(field.key, field.default)
-            if field.type == "choice":
-                widget = QComboBox()
-                for option in field.choices:
-                    widget.addItem(str(option), option)
-                index = widget.findData(current)
-                if index < 0:
-                    index = widget.findData(field.default)
-                widget.setCurrentIndex(index if index >= 0 else 0)
-            elif field.type in ("int", "float"):
-                widget = QSpinBox() if field.type == "int" else QDoubleSpinBox()
-                if field.type == "float":
-                    widget.setDecimals(3)
-                widget.setRange(
-                    int(field.minimum) if field.minimum is not None else -1_000_000,
-                    int(field.maximum) if field.maximum is not None else 1_000_000,
-                )
-                widget.setValue(type(current)(current))
-            elif field.type == "bool":
-                widget = QCheckBox()
-                widget.setChecked(bool(current))
-            else:
-                widget = QLineEdit(str(current))
-            if field.hint:
-                widget.setToolTip(field.hint)
+            widget = make_option_widget(field, channel.options.get(field.key, field.default))
             key = f"opt::{field.key}"
             self._editors[key] = (widget, "option", (channel, field))
             layout.addRow(field.label, widget)
@@ -649,29 +631,9 @@ class DevicesPage(QWidget):
                 continue
             if editor_kind == "option":
                 channel, field = payload
-                channel.options[field.key] = self._coerce_option(
-                    self._read_editor(widget, field.type), field
-                )
+                apply_option_edit(channel.options, widget, field)
                 continue
             setattr(payload, key, coerce_value(self._read_editor(widget, editor_kind), editor_kind))
-
-    @staticmethod
-    def _coerce_option(value, field):
-        """把表单值转换成参数规格声明的类型，异常时退回默认值。"""
-        if value is None:
-            return field.default
-        try:
-            if field.type == "float":
-                return float(value)
-            if field.type == "int":
-                return int(value)
-            if field.type == "bool":
-                return bool(value)
-            if field.type == "str":
-                return str(value)
-            return type(field.default)(value) if field.default not in ("", None) else str(value)
-        except (TypeError, ValueError):
-            return field.default
 
     def apply_form(self) -> bool:
         if self._current is None:
@@ -711,7 +673,7 @@ class DevicesPage(QWidget):
             except ValueError:
                 return None
         if kind in CHOICE_SOURCES or kind in (
-            "base", "driver", "channel", "option", "choice", "register"
+            "base", "driver", "link", "channel"
         ):
             data = widget.currentData()
             return data if data is not None else widget.currentText()

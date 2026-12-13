@@ -13,18 +13,20 @@ from __future__ import annotations
 
 import os
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPointF, Qt  # noqa: E402
 from PySide6.QtGui import QMouseEvent  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 from icomm.core import project as project_io  # noqa: E402
+from icomm.core.models import DeviceDef, PointDef, Project  # noqa: E402
 from icomm.core.tags import QUALITY_BAD, QUALITY_GOOD, TagValue  # noqa: E402
 from icomm.ui.pages.scope import ARRAY_POINTS_PER_DIV, TIMEBASES, ScopePage  # noqa: E402
 from icomm.ui.scope_canvas import (  # noqa: E402
-    MAX_ROLLING_SAMPLES, ScopeCanvas, ScopeChannel, _wave_indices, format_seconds,
+    MAX_ROLLING_SAMPLES, ScopeCanvas, ScopeChannel, _trend_samples, _wave_indices, format_seconds,
 )
 
 _app: QApplication | None = None
@@ -225,6 +227,111 @@ class ScopeCanvasTest(unittest.TestCase):
         self.assertIn(89, indices)
         self.assertLessEqual(len(indices), 162)
 
+    def test_dense_display_reuses_indices_but_reads_original_and_accepts_new_frame(self):
+        channel = self.canvas.channels[0]
+        samples = [0.0] * 4096
+        samples[16:19] = [1.23456789, 8.0, -7.0]
+        self.canvas.set_waveform(channel.pid, samples)
+        indices = channel.wave_indices(0, 4095, 64)
+        self.assertNotIn(16, indices)
+        self.assertIs(indices, channel.wave_indices(0, 4095, 64))
+        self.assertEqual(self.canvas._sample_at(channel, 16 / 4095), 1.23456789)
+        self.assertEqual(channel.value_range(), (-7.0, 8.0))
+        self.assertEqual(channel.wave_indices(4, 4080, 70), _wave_indices(samples, 4, 4080, 70))
+        # 同一缓冲区装入等长新帧也必须替换缓存。
+        samples[16:19] = [0.0] * 3
+        samples[25] = 15.0
+        self.canvas.set_waveform(channel.pid, samples)
+        self.assertIn(25, channel.wave_indices(4, 4080, 70))
+        self.assertEqual(channel.value_range(), (0.0, 15.0))
+        self.canvas.clear_data()
+        self.assertIsNone(channel.value_range())
+
+    def test_trigger_source_is_scanned_once_then_tracks_edge_level_and_frame(self):
+        source = self.canvas.channels[0]
+        other = ScopeChannel("d.other", "other", color="#eecc00", sample_interval_us=WAVE_US)
+        self.canvas.set_channels([source, other])
+        samples = [0.0] * 4096
+        samples[700], samples[1600] = 3.0, 6.0
+        self.canvas.set_waveform(source.pid, samples)
+        self.canvas.set_waveform(other.pid, list(map(float, range(len(samples)))))
+        self.canvas.set_trigger("normal", "rising", 1.0, source.pid)
+        with patch.object(self.canvas, "_trigger_index", wraps=self.canvas._trigger_index) as scan:
+            self.canvas.grab()
+            self.canvas.set_cursor("A", 0.0)
+            self.canvas.grab()
+            self.assertEqual(self.canvas._sample_at(other, 0.0), 700)
+            self.assertEqual(scan.call_count, 1)
+        self.canvas.set_trigger("normal", "rising", 4.0, source.pid)
+        self.assertEqual(self.canvas._sample_at(other, 0.0), 1600)
+        self.canvas.set_trigger("normal", "falling", 4.0, source.pid)
+        self.assertEqual(self.canvas._sample_at(other, 0.0), 1601)
+        samples[900] = 9.0
+        self.canvas.set_waveform(source.pid, samples)
+        self.assertEqual(self.canvas._sample_at(other, 0.0), 901)
+
+    def test_trend_preserves_time_columns_impulses_and_step_cursor(self):
+        samples = [(0.0, 1), (0.01, 2), (0.03, 8), (0.04, -7), (0.06, 3),
+                   (0.8, 2), (0.81, 1), (0.84, -2), (0.85, 5), (0.89, 3)]
+        self.assertEqual(_trend_samples(samples, 0, 10), [samples[i] for i in (0, 2, 3, 4, 5, 7, 8, 9)])
+        channel = ScopeChannel("d.a", "a", color="#ff8844", kind="scalar")
+        channel.samples = [(float(i), 0.0) for i in range(1, 4001)]
+        channel.samples[1999:2001] = [(2000.0, 1.0), (2000.0, 0.0)]
+        self.canvas.set_channels([channel])
+        self.canvas.set_timebase(400.0)
+        self.canvas.grab()
+        self.assertTrue(self.canvas._decimated)
+        self.assertEqual(self.canvas._sample_at(channel, 0.5), 1.0)
+        channel.digital = True
+        self.canvas.grab()
+        self.assertFalse(self.canvas._decimated)
+        self.assertEqual(self.canvas._sample_at(channel, 0.5), 0.0)
+        self.assertEqual(len(channel.samples), 4000)
+
+
+class ChannelSelectionTest(unittest.TestCase):
+    def test_batch_buttons_refresh_once_and_clear_hidden_frames(self):
+        project = Project(devices=[DeviceDef("d", points=[
+            PointDef(f"ch{i}", scope=True, kind="array" if i % 2 else "scalar", sample_interval_us=100)
+            for i in range(12)
+        ])])
+        page = ScopePage(project)
+        self.addCleanup(page.deleteLater)
+        buttons = {button.text(): button for button in page.findChildren(QPushButton)}
+        wave = next(channel for channel in page.canvas.channels if channel.is_array)
+        page.canvas.set_waveform(wave.pid, [1.0, 2.0])
+        wave.buffer_wave(1.0)
+        changes = []
+        page.viewChanged.connect(lambda: changes.append(len(page.canvas.visible_channels())))
+        with patch.object(page, "_refresh_trigger_sources", wraps=page._refresh_trigger_sources) as refresh:
+            for action, count in (("仅标量", 6), ("仅波形", 6), ("全不选", 0), ("全选", 12), ("全选", 12)):
+                buttons[action].click()
+                self.assertEqual(page.trigger_source.count(), count)
+                self.assertIn(f"12 个可选，已选 {count} 个", page.hint.text())
+                for row in range(page.channel_list.count()):
+                    item = page.channel_list.item(row)
+                    channel = page.canvas.channel(item.data(Qt.UserRole))
+                    self.assertEqual(item.checkState() == Qt.Checked, channel.visible)
+            self.assertEqual(refresh.call_count, 4)
+        self.assertEqual(changes, [6, 6, 0, 12])
+        self.assertEqual(wave.buffered_samples, 0)
+        self.assertTrue(all(view.visible for view in project.scope_view.channels.values()))
+
+    def test_hint_tracks_single_checkbox_and_batch_after_adding_a_point(self):
+        page = ScopePage(Project(devices=[DeviceDef("d", points=[
+            PointDef("wave", kind="array", scope=True), PointDef("scalar", scope=True),
+            PointDef("extra", scope=False),
+        ])]))
+        self.addCleanup(page.deleteLater)
+        self.assertIn("2 个可选，已选 2 个", page.hint.text())
+        page._select_kind("array")
+        self.assertIn("2 个可选，已选 1 个", page.hint.text())
+        page.channel_list.item(0).setCheckState(Qt.Unchecked)
+        self.assertIn("2 个可选，已选 0 个", page.hint.text())
+        self.assertTrue(page.add_point("d.extra"))
+        page._set_all(True)
+        self.assertIn("3 个可选，已选 3 个", page.hint.text())
+
 
 class FormatSecondsTest(unittest.TestCase):
     def test_units(self) -> None:
@@ -324,6 +431,22 @@ class ScopePageTest(unittest.TestCase):
         self.page.canvas.set_timebase(3 * WAVE_US / 1e6)
         self.assertEqual(self.page.timebase_combo.currentText(), "2 点/格")
         self.assertAlmostEqual(self.page.canvas.sec_per_div, 2 * WAVE_US / 1e6, places=9)
+
+    def test_hiding_legend_keeps_waveform_cursors_and_zoom(self):
+        canvas = self.page.canvas
+        channel = self._visible_array()
+        canvas.set_timebase(5 * WAVE_US / 1e6)
+        canvas.set_cursors(0.1, 0.9)
+        before = canvas.cursor_readings(channel)
+        self.page.legend.click()
+        self.assertFalse(canvas.show_legend)
+        self.assertTrue(canvas.show_cursors)
+        self.assertFalse(canvas.grab().isNull())
+        self.assertEqual(canvas.cursor_readings(channel), before)
+        self.assertAlmostEqual(canvas.sec_per_div, 5 * WAVE_US / 1e6)
+        self.page._reset_view()
+        self.assertTrue(self.page.legend.isChecked())
+        self.assertTrue(canvas.show_legend)
 
     def test_rolling_preserves_frames_and_gaps_with_bounded_buffer(self) -> None:
         channel = self._visible_array()

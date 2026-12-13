@@ -18,7 +18,9 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtGui import QColor, QImage, QKeySequence  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QSpinBox, QStyle, QStyleOptionSpinBox  # noqa: E402
 from PySide6.QtWidgets import QColorDialog, QMessageBox  # noqa: E402
 from PySide6.QtWidgets import QApplication, QPushButton, QToolBar, QToolButton, QWidget  # noqa: E402
 
@@ -196,6 +198,58 @@ class AppearanceTest(unittest.TestCase):
             palette = theme.PRESETS[name]
             problems = palette.copy().normalize()
             self.assertEqual(problems, [], f"预设「{name}」有非法颜色：{problems}")
+
+    def test_custom_button_foreground_tracks_fill(self):
+        appearance = theme.Appearance()
+        appearance.palette.accent = "#fff"
+        appearance.palette.danger = "#101010"
+        sheet = theme.build_stylesheet(appearance)
+        self.assertIn("color: #000000", sheet.split("QPushButton#primary {")[1].split("}")[0])
+        self.assertIn("color: #ffffff", sheet.split("QPushButton#danger {")[1].split("}")[0])
+        for name in theme.preset_names():
+            with self.subTest(name=name):
+                appearance.palette = theme.PRESETS[name]
+                self.assertTrue(theme.build_stylesheet(appearance))
+
+    def test_control_icons_are_embedded_and_adapt_to_custom_backgrounds(self):
+        appearance = theme.Appearance()
+        for color, ink in (("#ffffff", "black"), ("#101010", "white")):
+            appearance.palette.accent = color
+            appearance.palette.input_button_bg = color
+            sheet = theme.build_stylesheet(appearance)
+            for name in ("up", "down", "check", "mixed"):
+                path = f":/vvphmi-controls/{name}-{ink}.xpm"
+                self.assertIn(path, sheet)
+                self.assertFalse(QImage(path).isNull(), path)
+
+    def test_control_images_leave_native_clicks_intact(self):
+        for preset in ("天蓝", "浅色办公"):
+            sheet = theme.build_stylesheet(theme.Appearance(palette=theme.PRESETS[preset]))
+            for kind in (QSpinBox, QDoubleSpinBox):
+                with self.subTest(preset=preset, kind=kind):
+                    box = kind()
+                    self.addCleanup(box.deleteLater)
+                    box.setStyleSheet(sheet)
+                    box.setValue(12)
+                    box.resize(160, 32)
+                    box.show()
+                    _app.processEvents()
+                    option = QStyleOptionSpinBox()
+                    box.initStyleOption(option)
+                    for part, value in ((QStyle.SC_SpinBoxUp, 13), (QStyle.SC_SpinBoxDown, 12)):
+                        rect = box.style().subControlRect(QStyle.CC_SpinBox, option, part, box)
+                        self.assertFalse(rect.isEmpty())
+                        QTest.mouseClick(box, Qt.LeftButton, pos=rect.center())
+                        self.assertEqual(box.value(), value)
+            check = QCheckBox()
+            self.addCleanup(check.deleteLater)
+            check.setStyleSheet(sheet)
+            check.setTristate(True)
+            check.show()
+            _app.processEvents()
+            for state in (Qt.PartiallyChecked, Qt.Checked, Qt.Unchecked):
+                QTest.mouseClick(check, Qt.LeftButton)
+                self.assertEqual(check.checkState(), state)
 
     def test_apply_changes_stylesheet_and_constants(self):
         theme.apply_preset("浅色办公")
@@ -1271,6 +1325,108 @@ class MainWindowControlIntegrationTest(unittest.TestCase):
         save_texts = [action.text() for action in save_as.actions() if not action.isSeparator()]
         self.assertIn("保存参数设置…", save_texts)
         self.assertIn("保存整个工程…", save_texts)
+
+    def test_shell_shortcuts_and_console_reuse_existing_actions(self):
+        window = self.window
+        actions = {button.defaultAction() for button in window.sidebar.findChildren(QToolButton)}
+        self.assertIn(window.action_open, actions)
+        self.assertIn(window.action_save, actions)
+        self.assertEqual(window.action_open.shortcut(), QKeySequence(QKeySequence.Open))
+        self.assertEqual(window.action_save.shortcut(), QKeySequence(QKeySequence.Save))
+        self.assertIs(window.console_button.menu(), window.console_menu)
+        self.assertEqual(window.console_button.popupMode(), QToolButton.InstantPopup)
+        self.assertIsNone(window.console_button.defaultAction())
+        self.assertEqual(window.project_name.text(), self.project.name)
+        self.assertTrue(all(not window.nav.item(i).icon().isNull() for i in range(len(NAV_ITEMS))))
+
+    def test_recent_menu_names_project_folders_and_confirms_before_opening(self):
+        window = self.window
+        window._refresh_recent_projects_menu()
+        current = window.recent_menu.actions()[0]
+        self.assertIn(os.path.basename(window.paths.root), current.text())
+        window._dirty = True
+        window._update_title()
+        self.assertEqual(window.project_state.text(), "未保存")
+        with patch.object(window, "_open_project_path") as open_project:
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Cancel):
+                current.trigger()
+                open_project.assert_not_called()
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                current.trigger()
+                open_project.assert_called_once_with(window.paths.project_file)
+
+    def test_cancelled_close_and_failed_save_keep_project_open(self):
+        window = self.window
+        window.show()
+        window._dirty = True
+        window.settings.confirm_on_exit = True
+        storage = window.storage
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Cancel):
+            self.assertFalse(window.close())
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Save), \
+                patch.object(project_store, "save_project", side_effect=OSError("不可写")), \
+                patch.object(QMessageBox, "critical") as error:
+            self.assertFalse(window.close())
+            error.assert_called_once()
+        self.assertTrue(window.isVisible())
+        self.assertIs(window.storage, storage)
+        self.assertTrue(window._dirty)
+
+    def test_cancelled_save_as_keeps_dirty_project_on_close_and_switch(self):
+        window = self.window
+        window.show()
+        window.settings.confirm_on_exit = True
+        window.paths.project_file = ""
+        window._dirty = True
+        window._update_title()
+        storage = window.storage
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Save), \
+                patch.object(SaveAsDialog, "exec", return_value=SaveAsDialog.Rejected) as save_as, \
+                patch.object(window, "_open_project_path") as open_project:
+            self.assertFalse(window.close())
+            window._request_open_project("other.iprj")
+            self.assertEqual(save_as.call_count, 2)
+            open_project.assert_not_called()
+        self.assertTrue(window.isVisible())
+        self.assertIs(window.storage, storage)
+        self.assertTrue(window._dirty)
+        self.assertEqual(window.project_state.text(), "未保存")
+
+    def test_shell_theme_refresh_preserves_page_and_alarm_attention(self):
+        before = theme.appearance()
+        self.addCleanup(lambda: theme.apply(before))
+        window = self.window
+        window.status_alarms.click()
+        row = NAV_ITEMS.index("报警记录")
+        self.assertEqual(window.nav.currentRow(), row)
+        old_icon_key = window.nav.item(row).icon().cacheKey()
+        theme.apply_preset("浅色办公")
+        window._refresh_appearance()
+        self.assertEqual(window.nav.currentRow(), row)
+        self.assertNotEqual(window.nav.item(row).icon().cacheKey(), old_icon_key)
+        window._alarm_count_changed(3, 2)
+        self.assertTrue(window.status_alarms.property("attention"))
+        self.assertIn("未确认 2", window.status_alarms.text())
+        window._alarm_count_changed(3, 0)
+        self.assertFalse(window.status_alarms.property("attention"))
+        self.assertEqual(window.status_alarms.text(), "报警 3")
+
+    def test_large_font_keeps_project_path_available_when_status_bar_is_narrow(self):
+        before = theme.appearance()
+        self.addCleanup(lambda: theme.apply(before))
+        window = self.window
+        theme.apply(theme.Appearance(font_size=20, density="宽松"))
+        window._refresh_appearance()
+        window.resize(910, 485)
+        window.show()
+        _app.processEvents()
+        self.assertTrue(window.status_path.isHidden())
+        self.assertIn(window.paths.root, window.project_name.toolTip())
+        self.assertTrue(window.status_last.isVisible())
+        self.assertTrue(window.status_clock.isVisible())
+        window.resize(1440, 900)
+        _app.processEvents()
+        self.assertTrue(window.status_path.isVisible())
 
     def test_current_project_is_remembered_for_next_start(self):
         """打开工程后要把路径记下来，下次启动直接回到它（而不是又回到默认储能示例）。"""

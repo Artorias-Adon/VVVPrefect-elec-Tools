@@ -8,6 +8,7 @@
 产物::
 
     dist/VVPhmi/VVPhmi.exe      # 无控制台窗口
+    dist/VVPhmi/VVPhmiAgent.exe # 本机命令行 / MCP stdio（Windows）
     dist/VVPhmi/               # 整个目录一起拷到工控机即可运行
 
 要点说明：
@@ -35,11 +36,13 @@ APP_DESCRIPTION = _versionitem.get("APP_DESCRIPTION", "VVPhmi")
 _version_tuple = tuple(int(part) for part in re.findall(r"\d+", APP_VERSION)[:4]) or (0, 0, 0)
 _version_tuple = (_version_tuple + (0, 0, 0, 0))[:4]
 
-_version_file = os.path.join("build", "version_info.txt")
 os.makedirs("build", exist_ok=True)
-with open(_version_file, "w", encoding="utf-8") as fh:
-    fh.write(
-        f"""VSVersionInfo(
+
+
+def _version_file(name):
+    path = os.path.join("build", name + "_version_info.txt")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(f"""VSVersionInfo(
   ffi=FixedFileInfo(
     filevers={_version_tuple},
     prodvers={_version_tuple},
@@ -57,17 +60,18 @@ with open(_version_file, "w", encoding="utf-8") as fh:
         [StringStruct('CompanyName', 'VVPhmi'),
          StringStruct('FileDescription', '{APP_DESCRIPTION}'),
          StringStruct('FileVersion', '{APP_VERSION}'),
-         StringStruct('InternalName', 'VVPhmi'),
+         StringStruct('InternalName', '{name}'),
          StringStruct('LegalCopyright', ''),
-         StringStruct('OriginalFilename', 'VVPhmi.exe'),
+         StringStruct('OriginalFilename', '{name}.exe'),
          StringStruct('ProductName', 'VVPhmi 超棒的上位机'),
          StringStruct('ProductVersion', '{APP_VERSION}')])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]
 )
-"""
-    )
+""")
+    return path
+
 
 #: 各协议驱动跟着依赖走；IEC 61850 的 Python 绑定只有 Windows 预编译包
 hiddenimports = [
@@ -133,8 +137,12 @@ excludes = [
     "pip",
 ]
 
+_entries = ["main.py"]
+if os.name == "nt":
+    _entries.append("vvphmi_agent.py")
+
 a = Analysis(
-    ["main.py"],
+    _entries,
     pathex=["."],
     binaries=[],
     # 图标等资源打进包，运行时由 icomm/ui/resources.py 定位
@@ -179,9 +187,19 @@ pyz = PYZ(a.pure)
 
 _exe_icon = "assets/icon.ico" if os.name == "nt" else None
 
+# 共用依赖分析、运行时钩子和 _internal，每个进程只执行自己的入口。
+_entry_names = {os.path.splitext(path)[0] for path in _entries}
+if not _entry_names.issubset({entry[0] for entry in a.scripts}):
+    raise RuntimeError("缺少 PyInstaller 入口脚本")
+
+
+def _scripts_for(name):
+    return [entry for entry in a.scripts if entry[0] not in _entry_names or entry[0] == name]
+
+
 exe = EXE(
     pyz,
-    a.scripts,
+    _scripts_for("main"),
     [],
     exclude_binaries=True,
     name="VVPhmi",
@@ -198,11 +216,26 @@ exe = EXE(
     # 可执行文件本身的图标（资源管理器里显示的那个；macOS 用 BUNDLE 的 .icns）
     icon=_exe_icon,
     # 资源管理器"属性 → 详细信息"里的版本号（由上面的 APP_VERSION 生成；Windows 专用）
-    version=_version_file,
+    version=_version_file("VVPhmi"),
 )
 
+_executables = [exe]
+if os.name == "nt":
+    _executables.append(EXE(
+        pyz,
+        _scripts_for("vvphmi_agent"),
+        [],
+        exclude_binaries=True,
+        name="VVPhmiAgent",
+        console=True,
+        strip=False,
+        upx=False,
+        icon=_exe_icon,
+        version=_version_file("VVPhmiAgent"),
+    ))
+
 coll = COLLECT(
-    exe,
+    *_executables,
     a.binaries,
     a.datas,
     strip=False,

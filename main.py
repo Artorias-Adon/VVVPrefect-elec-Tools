@@ -7,6 +7,7 @@
     python main.py --project-home D:/VVPproject   # 指定工程仓库目录
     python main.py --db D:/data/x.db    # 覆盖历史库路径（自定义路径 = 松散模式）
     python main.py --sim                # 演示模式：同时拉起内置仿真器并开始采集
+    python main.py --agent read --agent-name bench  # 本次运行开放本机只读接口
     python main.py --version            # 显示软件版本
 
 工程仓库（VVPproject）默认不用手填：见 :func:`icomm.core.project_store.discover_project_home`。
@@ -26,14 +27,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
-
-from icomm import APP_NAME, APP_SHORT, APP_VERSION  # noqa: E402
+from icomm import APP_SHORT, APP_VERSION  # noqa: E402
 from icomm.core import project as project_io  # noqa: E402
-from icomm.core import project_store  # noqa: E402
 from icomm.core import settings as app_settings  # noqa: E402
-from icomm.ui import qtboot  # noqa: E402
-from icomm.ui.main_window import MainWindow  # noqa: E402
 
 #: 首次运行默认载入的示例工程（软件设置里可以改；权威默认值在 core.project）
 DEFAULT_SAMPLE = project_io.DEFAULT_SAMPLE
@@ -73,6 +69,8 @@ def app_base_dir() -> str:
 
 def load_startup_project(args, workdir: str, settings):
     """按命令行参数决定启动时打开哪个工程。返回 (工程, 路径信息, 是否新建)。"""
+    from icomm.core import project_store
+
     if args.project:
         project, paths = project_store.open_project(
             args.project, workdir=workdir, upgrade=True
@@ -100,7 +98,7 @@ def load_startup_project(args, workdir: str, settings):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=APP_NAME)
+    parser = argparse.ArgumentParser(description=f"{APP_SHORT} 电气设备联调与运行监视")
     parser.add_argument("--version", action="version", version=f"{APP_SHORT} {APP_VERSION}")
     parser.add_argument(
         "--project",
@@ -125,23 +123,26 @@ def main() -> int:
     )
     parser.add_argument("--db", default="", help="覆盖历史库路径（设为自定义路径即松散模式）")
     parser.add_argument(
-        "--sim", action="store_true", help="演示模式：同时拉起内置 Modbus TCP 仿真器并自动开始采集"
+        "--sim", action="store_true", help="演示模式：按启用通道启动本机仿真器，并按工程配置开始采集"
     )
+    parser.add_argument("--agent", choices=("read", "control"), help="仅本次运行开放本机 AI Agent，只读或控制")
+    parser.add_argument("--agent-name", default="default", help="本机 Agent 实例名，默认 default")
     args = parser.parse_args()
+
+    # --version / --help 无需初始化 Qt，也无需加载工程和驱动。
+    from PySide6.QtWidgets import QApplication
+    from icomm.ui import qtboot
+    from icomm.ui.startup import StartupRuntime
+
+    if args.agent or args.agent_name != "default":
+        from icomm.api.local_agent import validate_instance
+        try:
+            validate_instance(args.agent_name)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     base = app_base_dir()
     settings = app_settings.load_settings(base)
-    # 工程仓库：命令行 > 软件设置 > 自动查找（环境变量/向上找/文档目录/就近新建）
-    preferred = args.project_home or args.workdir or settings.project_home
-    workdir, why = project_store.discover_project_home(base, preferred)
-    if not settings.project_home:
-        # 把第一次找到的位置记下来，下次启动就不用再猜（用户之后也能在设置里改）
-        settings.project_home = workdir
-        try:
-            app_settings.save_settings(settings, base)
-        except OSError:
-            pass
-
     app = QApplication(sys.argv)
     app.setApplicationName(APP_SHORT)
 
@@ -156,34 +157,11 @@ def main() -> int:
     if icon is not None:
         app.setWindowIcon(icon)
 
+    runtime = StartupRuntime(app, args, base, settings, load_startup_project)
     try:
-        project, paths, created = load_startup_project(args, workdir, settings)
-    except Exception as exc:
-        QMessageBox.critical(None, "工程载入失败", str(exc))
-        return 1
-
-    if args.db:
-        project.storage.db_in_project = False
-        project.storage.db_path = os.path.abspath(args.db)
-        paths = project_store.resolve(project, paths.project_file, origin_iprj=paths.origin_iprj)
-
-    window = MainWindow(project, paths, workdir=workdir, base_dir=base)
-    window.show()
-
-    print(f"[{APP_SHORT}] 工程仓库：{workdir}（{why}）")
-    if created:
-        window._log_status(f"已生成示例工程「{project.name}」，可直接点「启动采集」")
-
-    # 命令行参数优先于软件设置：--sim 一定开仿真器，没给参数才看设置
-    if args.sim:
-        window.action_sim.setChecked(True)
-        window.start_engine()
-    else:
-        if settings.auto_start_simulator:
-            window.action_sim.setChecked(True)
-        if settings.auto_start_engine:
-            window.start_engine()
-
+        runtime.start()
+    except (ValueError, RuntimeError, OSError) as exc:
+        parser.error(str(exc))
     return app.exec()
 
 

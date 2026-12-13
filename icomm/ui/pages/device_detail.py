@@ -36,6 +36,8 @@ def connection_text(channel) -> str:
     """把通道的连接参数拼成人能读的一行。"""
     if channel is None:
         return "（通道不存在）"
+    if channel.driver != "modbus":
+        return f"{channel.driver} / {channel.link}"
     options = channel.options or {}
     if channel.link == "rtu":
         return (

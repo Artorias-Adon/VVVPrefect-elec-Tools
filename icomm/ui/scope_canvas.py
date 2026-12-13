@@ -21,6 +21,7 @@ import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from operator import itemgetter
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPixmap, QPixmapCache, QPolygonF
@@ -111,18 +112,54 @@ def _wave_indices(values: Sequence[float], first: int, last: int, pixels: float)
     for offset in range(columns):
         start = first + count * offset // columns
         stop = first + count * (offset + 1) // columns
-        low = high = start
-        for index in range(start + 1, stop):
-            if values[index] < values[low]:
-                low = index
-            if values[index] > values[high]:
-                high = index
-        for index in sorted((low, high)):
-            if index > indices[-1]:
-                indices.append(index)
+        bucket = values[start:stop]
+        low = start + bucket.index(min(bucket))
+        high = start + bucket.index(max(bucket))
+        if high < low:
+            low, high = high, low
+        if low > indices[-1]:
+            indices.append(low)
+        if high > low:
+            indices.append(high)
     if last > indices[-1]:
         indices.append(last)
     return indices
+
+
+def _trend_samples(
+    samples: list[tuple[float, float]], start: float, pixels_per_second: float,
+) -> list[tuple[float, float]]:
+    """不等间隔的模拟量按实际横坐标分列，保留每列首尾和极值的先后顺序。"""
+    result = []
+    first = 0
+    while first < len(samples):
+        column = int((samples[first][0] - start) * pixels_per_second)
+        low = high = first
+        stop = first + 1
+        while stop < len(samples):
+            ts, value = samples[stop]
+            if int((ts - start) * pixels_per_second) != column:
+                break
+            if value < samples[low][1]:
+                low = stop
+            if value > samples[high][1]:
+                high = stop
+            stop += 1
+        for index in sorted({first, low, high, stop - 1}):
+            result.append(samples[index])
+        first = stop
+    return result
+
+
+def _draw_curve(painter: QPainter, pen: QPen, points: list[QPointF], dense: bool) -> None:
+    painter.setPen(pen)
+    # 密集波形反复折返时，Qt 为整条粗折线计算连接轮廓的开销很高。
+    # 仅不透明实线拆为首尾相接的线段，虚线须维持相位，半透明线不可叠色。
+    if dense and pen.style() == Qt.SolidLine and pen.color().alpha() == 255:
+        painter.drawLines([p for pair in zip(points, points[1:]) for p in pair])
+    else:
+        painter.drawPolyline(QPolygonF(points))
+
 
 @dataclass
 class ScopeChannel:
@@ -157,6 +194,33 @@ class ScopeChannel:
     sample_interval_s: float | None = None
     start_time_s: float | None = None
     extrema: tuple[float, float] | None = None
+    # 每路只保留当前帧的触发沿和一个视窗的抽取索引；原始点供测量、光标和导出。
+    _trigger: tuple[float, str, int] | None = field(default=None, init=False, repr=False, compare=False)
+    _indices: tuple[tuple[int, int, int], list[int]] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def replace_wave(self, values: Sequence[float]) -> None:
+        self.values = values
+        self.extrema = None
+        self._trigger = None
+        self._indices = None
+
+    def value_range(self) -> tuple[float, float] | None:
+        if self.is_array:
+            if self.extrema is None and self.values:
+                self.extrema = min(self.values), max(self.values)
+            return self.extrema
+        if self.samples:
+            values = [v for _, v in self.samples]
+            return min(values), max(values)
+        return None
+
+    def wave_indices(self, first: int, last: int, pixels: float) -> range | list[int]:
+        key = (first, last, int(pixels))
+        if self._indices is not None and self._indices[0] == key:
+            return self._indices[1]
+        indices = _wave_indices(self.values, first, last, pixels)
+        self._indices = (key, indices) if isinstance(indices, list) else None
+        return indices
 
     @property
     def interval_seconds(self) -> float:
@@ -231,6 +295,7 @@ class ScopeCanvas(QWidget):
         self.cursor_a = 0.25
         self.cursor_b = 0.75
         self.show_cursors = True
+        self.show_legend = True
         self.empty_message = "请在左侧勾选要显示的通道"
         self.rolling = False
         #: 录波模式的横向平移：窗口里第一个采样点的序号（"归位"时清零）
@@ -242,7 +307,6 @@ class ScopeCanvas(QWidget):
         self._drag_channel = None
         self._geometry = {}
         self._decimated = False
-        self._external_indices = None
         self.setMinimumHeight(240)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
@@ -252,7 +316,6 @@ class ScopeCanvas(QWidget):
 
     def set_channels(self, channels: list[ScopeChannel]) -> None:
         self.channels = channels
-        self._external_indices = None
         if channels and not self.trigger_pid:
             self.trigger_pid = channels[0].pid
         self.update()
@@ -260,7 +323,6 @@ class ScopeCanvas(QWidget):
     def clear_channels(self) -> None:
         """清空通道（工程切换时用，避免残留上一个工程的曲线）。"""
         self.channels = []
-        self._external_indices = None
         self.trigger_pid = ""
         self.update()
 
@@ -305,7 +367,7 @@ class ScopeCanvas(QWidget):
         channel = self.channel(pid)
         if channel is None:
             return
-        channel.values = values
+        channel.replace_wave(values)
         channel.received_ts = timestamp
         if sample_interval_us:
             channel.sample_interval_us = sample_interval_us
@@ -326,11 +388,9 @@ class ScopeCanvas(QWidget):
 
     def clear_data(self) -> None:
         for channel in self.channels:
-            channel.values = []
+            channel.replace_wave([])
             channel.samples = []
-            channel.extrema = None
             channel.clear_frames()
-        self._external_indices = None
         self.update()
 
     # -------------------------------------------------- 参数
@@ -494,7 +554,7 @@ class ScopeCanvas(QWidget):
             return 0, 0.0
         count = len(channel.values)
         if self.trigger_mode in ("normal", "single") and count > 1:
-            offset = self._trigger_index(channel.values, self.trigger_level, self.trigger_edge)
+            offset = self._channel_trigger(channel)
             count = max(1, count - offset)
         return count, channel.interval_seconds
 
@@ -571,7 +631,14 @@ class ScopeCanvas(QWidget):
             max(10, self.height() - top - bottom),
         )
 
-    def _trigger_index(self, values: list[float], level: float, edge: str) -> int:
+    def _channel_trigger(self, channel: ScopeChannel) -> int:
+        trigger = channel._trigger
+        if trigger is None or trigger[:2] != (self.trigger_level, self.trigger_edge):
+            index = self._trigger_index(channel.values, self.trigger_level, self.trigger_edge)
+            trigger = channel._trigger = (self.trigger_level, self.trigger_edge, index)
+        return trigger[2]
+
+    def _trigger_index(self, values: Sequence[float], level: float, edge: str) -> int:
         """在波形里找触发起点：第一个跨越触发电平的采样点。"""
         if len(values) < 2:
             return 0
@@ -679,13 +746,10 @@ class ScopeCanvas(QWidget):
     def _channel_range(channel: ScopeChannel, entry) -> tuple[float, float]:
         if channel.digital:
             return -0.2, 1.2
-        values = channel.values if channel.is_array else [value for _, value in channel.samples]
-        if entry is not None:
-            low, high = entry[2:4]
-        elif values:
-            low, high = min(values), max(values)
-        else:
+        bounds = entry[2:4] if entry is not None else channel.value_range()
+        if bounds is None:
             return -1.0, 1.0
+        low, high = bounds
         pad = max((high - low) * 0.12, 0.05)
         return low - pad, high + pad
 
@@ -695,14 +759,7 @@ class ScopeCanvas(QWidget):
         if self.y_min is not None and self.y_max is not None and self.y_max > self.y_min:
             return self.y_min, self.y_max
         if extrema is None:
-            extrema = []
-            for channel in visible:
-                if channel.extrema is not None:
-                    extrema.append(channel.extrema)
-                    continue
-                values = channel.values if channel.is_array else [v for _t, v in channel.samples]
-                if values:
-                    extrema.append((min(values), max(values)))
+            extrema = [bounds for channel in visible if (bounds := channel.value_range()) is not None]
         if not extrema:
             return -1.0, 1.0
         low = min(pair[0] for pair in extrema)
@@ -858,13 +915,11 @@ class ScopeCanvas(QWidget):
                     painter.drawEllipse(QPointF(plot.left(), y), 2.4, 2.4)
                 continue
             triggered = self.trigger_mode in ("normal", "single")
-            if triggered:
-                start = self._trigger_offset(channel)
-                values = values[start:]
-                if len(values) < 2:
-                    continue
+            offset = self._trigger_offset(channel) if triggered else 0
+            if len(values) - offset < 2:
+                continue
             dt = channel.interval_seconds
-            first, last, window = self._array_view(len(values), dt)
+            first, last, window = self._array_view(len(values) - offset, dt)
             if window > 0:
                 t0 = first * dt
                 step = dt
@@ -876,23 +931,19 @@ class ScopeCanvas(QWidget):
                 scale = float(max(1, last - first))
             spacing = plot.width() * step / scale
             pixels = (last - first) * spacing
-            key = (id(values), first, last, int(pixels))
-            if channel.start_time_s is not None and self._external_indices and self._external_indices[0] == key:
-                indices = self._external_indices[1]
-            else:
-                indices = _wave_indices(values, first, last, pixels)
-                if channel.start_time_s is not None:
-                    self._external_indices = (key, indices)
+            indices = channel.wave_indices(first + offset, last + offset, pixels)
             self._decimated |= isinstance(indices, list)
+            left, bottom = plot.left(), plot.bottom()
+            width, height = plot.width(), plot.height()
+            shift = channel.view.time_offset_s if dt else 0
             points = [
                 QPointF(
-                    plot.left() + plot.width() * (index * step - t0 + (channel.view.time_offset_s if dt else 0)) / scale,
-                    plot.bottom() - plot.height() * (values[index] - low) / span,
+                    left + width * ((index - offset) * step - t0 + shift) / scale,
+                    bottom - height * (values[index] - low) / span,
                 )
                 for index in indices
             ]
-            painter.setPen(channel.pen())
-            painter.drawPolyline(QPolygonF(points))
+            _draw_curve(painter, channel.pen(), points, isinstance(indices, list))
 
             # 放大到点间距够大时把采样点画出来 —— 量跳变沿时要能看清每一个点
             if spacing >= 6.0 and len(points) <= 4000:
@@ -913,24 +964,27 @@ class ScopeCanvas(QWidget):
         span = high - low or 1.0
         start, end = self._x_window()
         width = max(1e-6, end - start)
+        left, bottom = plot.left(), plot.bottom()
+        pixels, height = plot.width(), plot.height()
 
         for channel in visible:
             shift = channel.view.time_offset_s
             samples = [(ts + shift, v) for ts, v in channel.samples if ts + shift >= start]
             if len(samples) < 2:
                 continue
+            dense = len(samples) > 2 * pixels
+            if dense and not channel.digital:
+                count = len(samples)
+                samples = _trend_samples(samples, start, pixels / width)
+                self._decimated |= len(samples) < count
             points = [
-                QPointF(
-                    plot.left() + plot.width() * (ts - start) / width,
-                    plot.bottom() - plot.height() * (value - low) / span,
-                )
+                QPointF(left + pixels * (ts - start) / width, bottom - height * (value - low) / span)
                 for ts, value in samples
             ]
             if channel.digital:
                 points = [points[0], *[p for old, new in zip(points, points[1:])
                                      for p in (QPointF(new.x(), old.y()), new)]]
-            painter.setPen(channel.pen())
-            painter.drawPolyline(QPolygonF(points))
+            _draw_curve(painter, channel.pen(), points, dense)
 
     # -------------------------------------------------- 光标与图例
 
@@ -949,11 +1003,10 @@ class ScopeCanvas(QWidget):
             return None
         start, end = self._x_window()
         target = start + (end - start) * ratio - channel.view.time_offset_s
-        times = [ts for ts, _v in channel.samples]
         if channel.digital:
-            position = bisect.bisect_right(times, target) - 1
+            position = bisect.bisect_right(channel.samples, target, key=itemgetter(0)) - 1
         else:
-            position = bisect.bisect_left(times, target)
+            position = bisect.bisect_left(channel.samples, target, key=itemgetter(0))
         position = min(max(position, 0), len(channel.samples) - 1)
         return channel.samples[position][1]
 
@@ -977,7 +1030,7 @@ class ScopeCanvas(QWidget):
         source = self.channel(self.trigger_pid)
         if source is None or not source.values:
             source = channel
-        index = self._trigger_index(source.values, self.trigger_level, self.trigger_edge)
+        index = self._channel_trigger(source)
         dt = channel.interval_seconds
         per_frame = self.sec_per_div * DIV_X / dt if dt else len(channel.values)
         return max(0, min(len(channel.values) - 1, index - int(per_frame * self.trigger_position)))
@@ -1040,9 +1093,11 @@ class ScopeCanvas(QWidget):
         font = QFont()
         font.setPointSize(9)
         painter.setFont(font)
-        box = QRectF(plot.left() + 8, plot.top() + 8, 300, 20)
+        box = QRectF(plot.left() + 4, plot.top() + 4, painter.fontMetrics().horizontalAdvance(delta_text) + 16, 20)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor(0, 0, 0, 160)))
+        background = QColor(theme.CANVAS_BG)
+        background.setAlpha(205)
+        painter.setBrush(QBrush(background))
         painter.drawRoundedRect(box, 4, 4)
         painter.setPen(QPen(QColor(theme.TEXT)))
         painter.drawText(box.adjusted(8, 0, 0, 0), Qt.AlignVCenter | Qt.AlignLeft, delta_text)
@@ -1057,34 +1112,44 @@ class ScopeCanvas(QWidget):
         font = QFont()
         font.setPointSize(9)
         painter.setFont(font)
-        y = plot.top() + 34
-        for channel in visible:
-            painter.setPen(channel.pen(1 if self.rolling else 1.6))
-            painter.drawLine(QPointF(plot.left() + 8, y - 4), QPointF(plot.left() + 34, y - 4))
-
+        metrics = painter.fontMetrics()
+        row_height = max(17, metrics.height() + 1)
+        top = plot.top() + 28
+        capacity = max(0, int((plot.bottom() - top - 4) / row_height))
+        rows = []
+        for channel in visible[:capacity] if self.show_legend else ():
             if self.rolling:
                 stats = rolling_data.get(channel.pid)
                 latest = f"{stats[1]} 点  峰峰值 {stats[3] - stats[2]:.1f} {channel.unit}" if stats else "无数据"
             elif channel.is_array:
                 latest = f"{len(channel.values)} 点" if channel.values else "无数据"
-                if channel.values:
-                    latest += f"  峰峰值 {max(channel.values) - min(channel.values):.1f} {channel.unit}"
+                bounds = channel.value_range()
+                if bounds is not None:
+                    latest += f"  峰峰值 {bounds[1] - bounds[0]:.1f} {channel.unit}"
             else:
                 latest = (
                     f"{channel.last_value:.{channel.decimals}f} {channel.unit}"
                     if channel.last_value is not None
                     else "无数据"
                 )
-            painter.setPen(QPen(QColor(channel.color)))
             readings = f"　{self.cursor_readings(channel)}" if self.show_cursors else ""
-            painter.drawText(
-                QRectF(plot.left() + 40, y - 12, plot.width() - 52, 18),
-                Qt.AlignLeft | Qt.AlignVCenter,
-                f"{channel.view.alias or channel.name}  {latest}{readings}",
-            )
-            y += 16
+            rows.append((channel, f"{channel.view.alias or channel.name}  {latest}{readings}"))
 
-        # 右下角标出当前时基/采样间隔（画在图内右上角，避免与 X 轴刻度重叠）
+        background = QColor(theme.CANVAS_BG)
+        background.setAlpha(205)
+        if rows:
+            width = min(plot.width() - 8, max(metrics.horizontalAdvance(text) for _, text in rows) + 46)
+            painter.fillRect(QRectF(plot.left() + 4, top - 2, width, len(rows) * row_height + 4), background)
+            for index, (channel, label) in enumerate(rows):
+                y = top + index * row_height
+                center = y + row_height / 2
+                painter.setPen(channel.pen(1 if self.rolling else 1.6))
+                painter.drawLine(QPointF(plot.left() + 8, center), QPointF(plot.left() + 34, center))
+                painter.setPen(QPen(QColor(channel.color)))
+                painter.drawText(QRectF(plot.left() + 40, y, width - 40, row_height),
+                                 Qt.AlignLeft | Qt.AlignVCenter, label)
+
+        # 隐藏通道图例时仍保留时基和抽取提示。
         painter.setPen(QPen(QColor(theme.TEXT_DIM)))
         if self.rolling:
             text = "帧间按接收时间估算"
@@ -1100,8 +1165,9 @@ class ScopeCanvas(QWidget):
             text = f"时基 {self.sec_per_div:g} 秒/格"
         if self._decimated:
             text += "　抽取显示（保留极值）"
-        painter.drawText(
-            QRectF(plot.left(), plot.top() + 4, plot.width() - 6, 16),
-            Qt.AlignRight | Qt.AlignVCenter,
-            text,
-        )
+        if self.show_legend and len(visible) > capacity:
+            text += f"　图例 {capacity}/{len(visible)}"
+        width = min(plot.width() - 8, metrics.horizontalAdvance(text) + 12)
+        box = QRectF(plot.right() - width - 4, plot.top() + 4, width, 20)
+        painter.fillRect(box, background)
+        painter.drawText(box.adjusted(0, 0, -6, 0), Qt.AlignRight | Qt.AlignVCenter, text)

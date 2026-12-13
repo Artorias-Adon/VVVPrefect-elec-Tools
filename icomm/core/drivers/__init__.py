@@ -14,6 +14,7 @@ from .base import (
     driver_catalog,
     driver_class,
     driver_names,
+    driver_option_schema,
     register_driver,
 )
 from . import modbus  # noqa: F401  —— 触发注册
@@ -32,6 +33,7 @@ __all__ = [
     "driver_catalog",
     "driver_class",
     "driver_names",
+    "driver_option_schema",
     "register_driver",
     "can",
     "iec61850",

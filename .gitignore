@@ -21,6 +21,7 @@ htmlcov/
 
 # 软件自己的运行期文件（软件目录只放软件；工程不在这里）
 settings.json
+driver-plugins/
 logs/
 *.log
 

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -39,7 +40,7 @@ from PySide6.QtWidgets import (
 from ...core import project_store
 from ...core import shell
 from ...core.models import Project, ProjectStorage
-from ...core.settings import PERIODIC_MAX_MS, PERIODIC_MIN_MS, AppSettings
+from ...core.settings import PERIODIC_MAX_MS, PERIODIC_MIN_MS, AppSettings, startup_scope_address
 from .. import theme
 from .appearance_editor import AppearanceEditor
 from .channel_editor import ChannelEditor
@@ -86,7 +87,7 @@ class SettingsDialog(QDialog):
     标签页：
     * **界面外观** —— 配色/字体/字号/密度 + 高级逐项自定义（实时预览）
     * **通信** —— 通道的连接参数（TCP / RTU）、新建/删除通道
-    * **软件设置** —— 启动行为、超时、示波器默认值等（存 data/settings.json）
+    * **软件设置** —— 启动行为、超时、示波器默认值等（存 settings.json）
     * **工程设置** —— 归档、保留天数、存放路径等（跟着工程文件走）
     """
 
@@ -191,11 +192,93 @@ class SettingsDialog(QDialog):
 
     # -------------------------------------------------- 软件设置页
 
+    def _build_startup_animation(self) -> QGroupBox:
+        box = QGroupBox("启动动画")
+        form = QFormLayout(box)
+        row = QHBoxLayout()
+        self.startup_animation = QComboBox()
+        for label, value in (("仅首次启动", "first"), ("每次启动", "always"), ("关闭", "never")):
+            self.startup_animation.addItem(label, value)
+        row.addWidget(self.startup_animation, 1)
+        style_label = QLabel("动画风格")
+        self.startup_animation_style = QComboBox()
+        self.startup_animation_style.addItem("极光", "aurora")
+        self.startup_animation_style.addItem("脉冲", "pulse")
+        style_label.setBuddy(self.startup_animation_style)
+        row.addSpacing(10)
+        row.addWidget(style_label)
+        row.addWidget(self.startup_animation_style, 1)
+        self.preview_animation = QPushButton("预览动画")
+        self.preview_animation.setAutoDefault(False)
+        self.preview_animation.setToolTip("仅播放所选动画，不执行启动任务，不改变首次播放记录。")
+        self.preview_animation.clicked.connect(self._preview_startup_animation)
+        row.addWidget(self.preview_animation)
+        form.addRow("播放时机", row)
+        hint = QLabel("「仅首次」按当前设置文件记录。切换工程或预览动画不会重置记录。")
+        hint.setProperty("appearanceHint", True)
+        hint.setWordWrap(True)
+        form.addRow("", hint)
+        return box
+
+    def _preview_startup_animation(self) -> None:
+        from ..startup_splash import preview_splash
+
+        preview_splash(self, self.startup_animation_style.currentData())
+
+    def _build_startup_tasks(self) -> QGroupBox:
+        box = QGroupBox("启动任务（下次启动时执行）")
+        grid = QGridLayout(box)
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(8)
+        grid.setColumnStretch(1, 1)
+        self.preload_project_drivers = QCheckBox("预加载工程驱动")
+        self.auto_sim = QCheckBox("启动内置仿真器")
+        self.auto_start = QCheckBox("自动开始采集")
+        self.auto_identify_scope = QCheckBox("识别外接示波器")
+        for row, (control, text) in enumerate((
+            (self.preload_project_drivers, "只加载工程所需的内置驱动依赖，不连接设备。"),
+            (self.auto_sim, "占用本地仿真端口，现场机器建议关闭。"),
+            (self.auto_start, "按启动时打开的工程配置连接设备并采集。"),
+            (self.auto_identify_scope, "仅向下方指定的主机和端口查询仪器身份。"),
+        )):
+            grid.addWidget(control, row, 0)
+            hint = QLabel(text)
+            hint.setWordWrap(True)
+            hint.setProperty("appearanceHint", True)
+            grid.addWidget(hint, row, 1)
+        address = QHBoxLayout()
+        address.setSpacing(8)
+        self.startup_scope_host = QLineEdit()
+        self.startup_scope_host.setPlaceholderText("主机名或 IP 地址")
+        self.startup_scope_host.setAccessibleName("示波器主机")
+        self.startup_scope_port = QSpinBox()
+        self.startup_scope_port.setRange(1, 65535)
+        self.startup_scope_port.setAccessibleName("示波器端口")
+        port_label = QLabel("端口")
+        port_label.setBuddy(self.startup_scope_port)
+        address.addWidget(self.startup_scope_host, 1)
+        address.addWidget(port_label)
+        address.addWidget(self.startup_scope_port)
+        scope_label = QLabel("示波器地址")
+        scope_label.setBuddy(self.startup_scope_host)
+        for control in (self.startup_scope_host, self.startup_scope_port, port_label, scope_label):
+            control.setEnabled(False)
+            self.auto_identify_scope.toggled.connect(control.setEnabled)
+        grid.addLayout(address, 4, 1)
+        grid.addWidget(scope_label, 4, 0, Qt.AlignRight)
+        return box
+
     def _build_app_tab(self) -> QWidget:
         page = QWidget()
+        page.setStyleSheet(
+            "QGroupBox QLabel, QGroupBox QCheckBox { background: transparent; }"
+            "QGroupBox QLabel[appearanceHint=true] { font-size: 12px; }"
+        )
         layout = QVBoxLayout(page)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
+        layout.addWidget(self._build_startup_animation())
+        layout.addWidget(self._build_startup_tasks())
 
         home_box = QGroupBox("工程存放位置")
         home_form = QFormLayout(home_box)
@@ -221,15 +304,21 @@ class SettingsDialog(QDialog):
         open_button.clicked.connect(self._open_project_home)
         home_row.addWidget(open_button)
         home_form.addRow("工程仓库", home_row)
+        self.sample_combo = QComboBox()
+        self.sample_combo.addItem(NO_SAMPLE, "")
+        for name in self._samples:
+            self.sample_combo.addItem(name, name)
+        self.sample_combo.setToolTip("未指定工程且没有可恢复的最近工程时，默认载入这个示例。")
+        home_form.addRow("首启载入示例", self.sample_combo)
         layout.addWidget(home_box)
         layout.addWidget(self._build_home_hint())
-        self.alarm_sound_box = QCheckBox("播放报警提示音（警告／严重）")
-        layout.addWidget(self.alarm_sound_box)
-        self.alarm_sound_box = QCheckBox("播放报警提示音（警告／严重）")
-        layout.addWidget(self.alarm_sound_box)
 
         window_box = QGroupBox("窗口")
         window_form = QFormLayout(window_box)
+        self.alarm_sound_box = QCheckBox("播放报警提示音（警告／严重）")
+        window_form.addRow("", self.alarm_sound_box)
+        self.confirm_exit = QCheckBox("退出前询问未保存的改动")
+        window_form.addRow("", self.confirm_exit)
         self.remember_window = QCheckBox("记住窗口大小与位置")
         self.remember_window.setToolTip(
             "关窗口时把大小和位置存下来，下次启动还原。\n"
@@ -253,26 +342,6 @@ class SettingsDialog(QDialog):
         window_row.addWidget(reset_button)
         window_form.addRow("", window_row)
         layout.addWidget(window_box)
-
-        start_box = QGroupBox("启动行为")
-        start_form = QFormLayout(start_box)
-        self.sample_combo = QComboBox()
-        self.sample_combo.addItem(NO_SAMPLE, "")
-        for name in self._samples:
-            self.sample_combo.addItem(name, name)
-        self.sample_combo.setToolTip("仅影响「没带参数启动」时载入哪个示例工程")
-        start_form.addRow("首启载入示例", self.sample_combo)
-
-        self.auto_sim = QCheckBox("启动后自动拉起内置仿真器")
-        self.auto_sim.setToolTip("现场机器建议关闭；打开后会占用仿真端口")
-        start_form.addRow("", self.auto_sim)
-
-        self.auto_start = QCheckBox("启动后自动开始采集")
-        start_form.addRow("", self.auto_start)
-
-        self.confirm_exit = QCheckBox("退出前询问未保存的改动")
-        start_form.addRow("", self.confirm_exit)
-        layout.addWidget(start_box)
 
         comm_box = QGroupBox("通信")
         comm_form = QFormLayout(comm_box)
@@ -613,7 +682,6 @@ class SettingsDialog(QDialog):
         self.remember_window.setChecked(s.remember_window)
         self.fullscreen_box.setChecked(bool(s.fullscreen))
         self.alarm_sound_box.setChecked(bool(s.alarm_sound))
-        self.alarm_sound_box.setChecked(bool(s.alarm_sound))
         self.window_size_label.setText(
             "下次启动会还原上次的大小与位置"
             if s.remember_window
@@ -621,6 +689,14 @@ class SettingsDialog(QDialog):
         )
         index = self.sample_combo.findData(s.default_sample)
         self.sample_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.startup_animation.setCurrentIndex(max(0, self.startup_animation.findData(s.startup_animation)))
+        self.startup_animation_style.setCurrentIndex(
+            max(0, self.startup_animation_style.findData(s.startup_animation_style))
+        )
+        self.preload_project_drivers.setChecked(s.preload_project_drivers)
+        self.auto_identify_scope.setChecked(s.auto_identify_scope)
+        self.startup_scope_host.setText(s.startup_scope_host)
+        self.startup_scope_port.setValue(s.startup_scope_port)
         self.auto_sim.setChecked(s.auto_start_simulator)
         self.auto_start.setChecked(s.auto_start_engine)
         self.confirm_exit.setChecked(s.confirm_on_exit)
@@ -707,6 +783,15 @@ class SettingsDialog(QDialog):
         super().reject()
 
     def accept(self) -> None:  # noqa: D102
+        scope_host = startup_scope_address(self.startup_scope_host.text())
+        if self.auto_identify_scope.isChecked() and not scope_host:
+            self.tabs.setCurrentIndex(2)
+            self.startup_scope_host.setFocus()
+            self.startup_scope_host.selectAll()
+            QMessageBox.warning(
+                self, "请检查示波器地址", "请填写主机名或 IP 地址。端口单独填写，地址中不要包含协议或路径。"
+            )
+            return
         name = self.name_edit.text().strip()
         if not name:
             QMessageBox.warning(self, "工程名不能为空", "请填写工程名。")
@@ -739,10 +824,15 @@ class SettingsDialog(QDialog):
         s.remember_window = self.remember_window.isChecked()
         s.fullscreen = self.fullscreen_box.isChecked()
         s.alarm_sound = self.alarm_sound_box.isChecked()
-        s.alarm_sound = self.alarm_sound_box.isChecked()
         if not s.remember_window:
             s.window_geometry = ""
         s.default_sample = self.sample_combo.currentData() or ""
+        s.startup_animation = self.startup_animation.currentData()
+        s.startup_animation_style = self.startup_animation_style.currentData()
+        s.preload_project_drivers = self.preload_project_drivers.isChecked()
+        s.auto_identify_scope = self.auto_identify_scope.isChecked()
+        s.startup_scope_host = scope_host
+        s.startup_scope_port = self.startup_scope_port.value()
         s.auto_start_simulator = self.auto_sim.isChecked()
         s.auto_start_engine = self.auto_start.isChecked()
         s.confirm_on_exit = self.confirm_exit.isChecked()

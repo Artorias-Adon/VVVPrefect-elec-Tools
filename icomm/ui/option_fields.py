@@ -101,15 +101,14 @@ def make_option_widget(field: OptionField, current: Any = None) -> QWidget:
         widget = SerialPortCombo(str(value or field.default))
     elif field.type in ("int", "float"):
         widget = QSpinBox() if field.type == "int" else QDoubleSpinBox()
+        cast = int if field.type == "int" else float
         if field.type == "float":
             widget.setDecimals(3)
-        low = int(field.minimum) if field.minimum is not None else -1_000_000
-        high = int(field.maximum) if field.maximum is not None else 1_000_000
+        low = cast(field.minimum) if field.minimum is not None else -1_000_000
+        high = cast(field.maximum) if field.maximum is not None else 1_000_000
         widget.setRange(low, high)
-        try:
-            widget.setValue(type(value)(value))
-        except (TypeError, ValueError):
-            widget.setValue(type(field.default)(field.default))
+        number = coerce_option(value, field)
+        widget.setValue(max(low, min(high, number)))
     elif field.type == "bool":
         widget = QCheckBox()
         widget.setChecked(bool(value))
@@ -120,6 +119,7 @@ def make_option_widget(field: OptionField, current: Any = None) -> QWidget:
         widget.setToolTip(field.hint)
         if isinstance(widget, SerialPortCombo):
             widget.setToolTipExtra(field.hint)
+    widget.setProperty("initialOptionValue", read_option_widget(widget, field))
     return widget
 
 
@@ -175,7 +175,7 @@ def coerce_option(value: Any, field: OptionField) -> Any:
         if field.type in ("str", "port"):
             return str(value)
         return type(field.default)(value) if field.default not in ("", None) else str(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return field.default
 
 
@@ -191,3 +191,10 @@ def options_from_widgets(
             continue
         options[field.key] = coerce_option(read_option_widget(widget, field), field)
     return options
+
+
+def apply_option_edit(options: dict[str, Any], widget: QWidget, field: OptionField) -> None:
+    """只写回实际改过的选项，保留无法由当前控件完整表示的旧值。"""
+    value = read_option_widget(widget, field)
+    if value != widget.property("initialOptionValue"):
+        options[field.key] = coerce_option(value, field)

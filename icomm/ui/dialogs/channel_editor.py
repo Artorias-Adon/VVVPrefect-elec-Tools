@@ -34,10 +34,11 @@ from ...core.drivers import (
     driver_catalog,
     driver_class,
     driver_names,
+    driver_option_schema,
 )
 from ...core.models import ChannelDef, Project
 from .. import theme
-from ..option_fields import apply_signals, make_option_widget, options_from_widgets
+from ..option_fields import apply_option_edit, apply_signals, make_option_widget
 
 LINK_LABELS = {
     "tcp": "TCP（网口 / 网关）",
@@ -204,7 +205,7 @@ class ChannelEditor(QWidget):
             heading.setStyleSheet(f"color: {theme.BORDER}; font-weight: 600;")
             self.form.addRow(heading)
 
-            schema = cls.option_schema(channel.link) if cls else []
+            schema = driver_option_schema(channel.driver, channel.link)
             self._option_widgets.clear()
             for field in schema:
                 widget = make_option_widget(field, channel.options.get(field.key, field.default))
@@ -217,7 +218,11 @@ class ChannelEditor(QWidget):
                 self.form.addRow(field.label, widget)
 
             if not schema:
-                note = QLabel("该协议没有可配置的连接参数。")
+                note = QLabel(
+                    "该协议没有可配置的连接参数。" if cls else
+                    f"未安装协议驱动「{channel.driver}」。可从「设置 → 安装并启用外部驱动…」启用。"
+                )
+                note.setWordWrap(True)
                 note.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
                 self.form.addRow(note)
 
@@ -316,9 +321,10 @@ class ChannelEditor(QWidget):
         channel = self._current
         if channel is None or self._loading:
             return False
-        cls = driver_class(channel.driver)
-        schema = cls.option_schema(channel.link) if cls else []
-        channel.options = options_from_widgets(self._option_widgets, schema)
+        for field in driver_option_schema(channel.driver, channel.link):
+            widget = self._option_widgets.get(field.key)
+            if widget is not None:
+                apply_option_edit(channel.options, widget, field)
         if not silent:
             self.changed.emit()
             self.reload(keep=channel.name)
@@ -392,6 +398,8 @@ class ChannelEditor(QWidget):
 
 def _connection_text(channel: ChannelDef) -> str:
     """把连接参数拼成一行看得懂的文字。"""
+    if channel.driver != "modbus":
+        return f"{channel.driver} / {LINK_LABELS.get(channel.link, channel.link)}"
     options = channel.options or {}
     if channel.link == "rtu":
         return (

@@ -177,19 +177,27 @@ class S7Simulator:
         from snap7 import Server, type as snap7_type
 
         server = Server(log=False)
-        server.register_area(snap7_type.SrvArea.DB, 1, self._db[1])
-        server.register_area(snap7_type.SrvArea.DB, 2, self._db[2])
-        server.register_area(snap7_type.SrvArea.MK, 0, self._areas["m"])
-        server.register_area(snap7_type.SrvArea.PE, 0, self._areas["i"])
-        server.register_area(snap7_type.SrvArea.PA, 0, self._areas["q"])
-        server.set_cpu_status(8)  # 8 = RUN
-        server.start(self.port)
-
         self._server = server
-        self._running = True
-        self._started_at = time.monotonic()
-        self._thread = threading.Thread(target=self._behave, name="icomm-s7-sim", daemon=True)
-        self._thread.start()
+        try:
+            # start(port) 默认监听所有接口；不支持按地址绑定时必须停止启动。
+            if not callable(getattr(server, "start_to", None)):
+                raise RuntimeError("当前 python-snap7 不支持按地址监听，请升级后再启动 S7 仿真器")
+            server.register_area(snap7_type.SrvArea.DB, 1, self._db[1])
+            server.register_area(snap7_type.SrvArea.DB, 2, self._db[2])
+            server.register_area(snap7_type.SrvArea.MK, 0, self._areas["m"])
+            server.register_area(snap7_type.SrvArea.PE, 0, self._areas["i"])
+            server.register_area(snap7_type.SrvArea.PA, 0, self._areas["q"])
+            server.set_cpu_status(8)  # 8 = RUN
+            status = server.start_to(self.host, self.port)
+            if isinstance(status, int) and status != 0:
+                raise RuntimeError(f"S7 监听 {self.address} 失败，错误码 {status}")
+            self._running = True
+            self._started_at = time.monotonic()
+            self._thread = threading.Thread(target=self._behave, name="icomm-s7-sim", daemon=True)
+            self._thread.start()
+        except Exception:
+            self.stop()
+            raise
         return self
 
     def stop(self) -> None:

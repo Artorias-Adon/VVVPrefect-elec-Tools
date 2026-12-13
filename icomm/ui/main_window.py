@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QStackedWidget,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -41,6 +43,8 @@ from ..api import build_service as build_api_service
 from ..core import csv_table, project as project_io, project_store, sheetio, writers
 from ..core import settings as app_settings
 from ..core.automation import AutomationService
+from ..core.drivers import DriverError
+from ..core.drivers.plugins import PLUGIN_DIRECTORY, install_driver_plugin
 from ..core.engine import AcquisitionEngine
 from ..core.fault import FaultRecorder
 from ..core.models import DISPLAY_BASES, Project, normalize_base, point_id
@@ -51,6 +55,7 @@ from ..core.tags import TagValue
 from ..storage import Storage
 from . import theme
 from . import tools as ui_tools
+from .agent import WindowAgent
 from .tools import param_record
 from .bridge import EngineBridge
 from .energy_service import EnergyService
@@ -76,6 +81,7 @@ from .pages.report import ReportPage
 from .pages.scope import ScopePage
 from .pages.trend import TrendPage
 from .qtboot import prepare_qt
+from .resources import line_icon
 from .tool_dock import TOOL_PAGE_PREFIX, NavList, SourceNavEntry, install_page_grip
 from .tools.mini_scope import MiniScopeWindow
 from .widgets import ElidedLabel, WaveCard
@@ -122,6 +128,9 @@ class MainWindow(QMainWindow):
         workdir: str = "",
         base_dir: str = "",
         parent: QWidget | None = None,
+        *,
+        defer_startup_windows: bool = False,
+        agent: WindowAgent | None = None,
     ) -> None:
         super().__init__(parent)
         prepare_qt()
@@ -146,12 +155,16 @@ class MainWindow(QMainWindow):
             self.project, self.paths, base_dir=self.base_dir, workdir=self.workdir
         )
         self.api = build_api_service(self.api_plant)
+        self.agent = agent or WindowAgent()
+        self.agent.attach(self)
         #: 定期清理过久的历史数据（按设置的开关启停，间隔见设置里的分钟数）
         self.purge_timer = QTimer(self)
         self.purge_timer.setInterval(30 * 60 * 1000)
         self.purge_timer.timeout.connect(self._auto_purge)
         self.bridge = EngineBridge()
         self._simulator = None
+        self._defer_startup_windows = defer_startup_windows
+        self._pending_simulator_warning: tuple[str, str] | None = None
         #: CAN 虚拟总线装置 / IEC 61850 仿真装置（跟主仿真器开关一起起停）
         self._can_sim = None
         self._iec61850_sim = None
@@ -198,6 +211,7 @@ class MainWindow(QMainWindow):
         self._build_pages()
         self._build_menus()
         self._build_statusbar()
+        self._style_shell()
         self._connect_bridge()
         self._attach_storage()
         self._attach_engine()
@@ -205,16 +219,8 @@ class MainWindow(QMainWindow):
         self._show_home()
         self._update_title()
         self._remember_project_path()
-        # 上次钉在左侧栏的工具页恢复回来
-        self.restore_embedded_tools()
-        # 上次开着「按键控制台」就还开着
-        if self.settings.keypad_dock_visible:
-            self.show_keypad_dock()
-        elif self.settings.watch_dock_visible:
-            self.show_watch_dock()
-        # 上次是全屏就还全屏（设置里勾了「全屏模式」也一样）
-        if self.settings.fullscreen:
-            self.set_fullscreen(True, remember=False)
+        if not defer_startup_windows:
+            self.restore_startup_windows()
 
         self._status_timer = QTimer(self)
         self._status_timer.timeout.connect(self._refresh_status)
@@ -238,6 +244,21 @@ class MainWindow(QMainWindow):
 
         # 下发历史：把工程文件夹里留的那份流水读回来（重启后还能查）
         self._load_param_history()
+
+    def restore_startup_windows(self) -> None:
+        """启动器在动画结束后再恢复可能显示窗口、浮动面板或提示框的操作。"""
+        self._defer_startup_windows = False
+        self.restore_embedded_tools()
+        if self.settings.keypad_dock_visible:
+            self.show_keypad_dock()
+        elif self.settings.watch_dock_visible:
+            self.show_watch_dock()
+        if self.settings.fullscreen:
+            self.set_fullscreen(True, remember=False)
+        if self._pending_simulator_warning:
+            title, message = self._pending_simulator_warning
+            self._pending_simulator_warning = None
+            QTimer.singleShot(0, self, lambda: QMessageBox.warning(self, title, message))
 
     # -------------------------------------------------- 界面搭建
 
@@ -372,9 +393,15 @@ class MainWindow(QMainWindow):
         #: 钉进左侧栏的工具页面：工具名 -> 页面控件
         self._embedded: dict[str, QWidget] = {}
 
+        self.sidebar = QWidget()
+        self.sidebar_layout = QVBoxLayout(self.sidebar)
+        self.sidebar_layout.setContentsMargins(0, 0, 0, 0)
+        self.sidebar_layout.setSpacing(0)
+        layout.addWidget(self.sidebar)
+
         self.nav = NavList()
         self.nav.setObjectName("nav")
-        self.nav.setFixedWidth(150)
+        self.nav.setAccessibleName("页面导航")
         self.nav.setContextMenuPolicy(Qt.CustomContextMenu)
         self.nav.customContextMenuRequested.connect(self._show_nav_menu)
         self.nav.toolDropped.connect(self.embed_tool)
@@ -384,7 +411,7 @@ class MainWindow(QMainWindow):
         self.nav.setItemWidget(self._dashboard_nav_item, self.dashboard_nav)
         self.nav.setCurrentRow(0)
         self.nav.currentRowChanged.connect(self._on_nav)
-        layout.addWidget(self.nav)
+        self.sidebar_layout.addWidget(self.nav, 1)
 
         self.stack = _PageStack()
         self._page_widgets: list[QWidget] = []
@@ -607,15 +634,19 @@ class MainWindow(QMainWindow):
         self.action_restart.triggered.connect(self.restart_engine)
 
         self.action_open = QAction("打开工程…", self)
+        self.action_open.setShortcut(QKeySequence.Open)
         self.action_open.setToolTip("打开工程包 / 工程文件 / 工程目录")
         self.action_open.triggered.connect(self.open_project)
 
         self.action_save = QAction("保存工程", self)
+        self.action_save.setShortcut(QKeySequence.Save)
         self.action_save.setToolTip("把整个工程保存到当前位置（含参数表、历史库）")
         self.action_save.triggered.connect(self.save_project)
 
         self.action_sim = QAction("启动内置仿真器", self)
-        self.action_sim.setToolTip("不接硬件也能出数据：本地跑一台 Modbus TCP 从站")
+        self.action_sim.setToolTip(
+            "按启用通道启动本机仿真器：Modbus TCP、S7、IEC 61850 仅监听 127.0.0.1，CAN 仅支持虚拟总线"
+        )
         self.action_sim.setCheckable(True)
         self.action_sim.toggled.connect(self._toggle_simulator)
 
@@ -670,6 +701,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.action_open)
         file_menu.addAction(self.action_save)
         self.recent_menu = file_menu.addMenu("最近打开的工程")
+        self.recent_menu.setToolTipsVisible(True)
         self.recent_menu.aboutToShow.connect(self._refresh_recent_projects_menu)
         self._refresh_recent_projects_menu()
         save_as_menu = file_menu.addMenu("保存为…")
@@ -794,6 +826,13 @@ class MainWindow(QMainWindow):
             )
         settings_menu.addSeparator()
         settings_menu.addAction(self.action_settings)
+        self.agent.install_menu(settings_menu)
+        self._menu_action(
+            settings_menu,
+            "安装并启用外部驱动…",
+            self.install_external_driver,
+            "选择受信的 Python 驱动文件并在本次运行中启用",
+        )
         settings_menu.addSeparator()
         self._menu_action(
             settings_menu, "恢复默认外观", self._restore_default_appearance, "换回「天蓝」主题与默认字号"
@@ -808,19 +847,90 @@ class MainWindow(QMainWindow):
         about_menu.addAction(self.action_standards)
         about_menu.addAction(self.action_manual_help)
 
-        # 采集控制只保留在「控制台」菜单，避免角落控件挡住菜单并造成按钮失效。
-        # 右上角：通知铃铛 + 运行状态
+        self._build_project_header()
+        # 右上角复用同一份「控制台」菜单，点开后再选操作，避免误触即启停。
         self.notifications = NotificationCenter(self)
         self.notifications.alarmAction.connect(self._on_notice_alarm)
         self.mode_label = QLabel("未运行")
-        self._style_mode_label()
+        self.mode_dot = QLabel()
+        self.console_button = QToolButton()
+        self.console_button.setObjectName("consoleMenu")
+        self.console_button.setText("采集控制")
+        self.console_button.setToolTip("打开控制台菜单，启动、停止或重启采集")
+        self.console_button.setPopupMode(QToolButton.InstantPopup)
+        self.console_button.setMenu(self.console_menu)
+        self.console_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.console_button.setIconSize(QSize(15, 15))
         self.corner_box = QWidget(bar)
+        self.corner_box.setObjectName("menuCorner")
         corner_row = QHBoxLayout(self.corner_box)
         corner_row.setContentsMargins(0, 0, 8, 0)
-        corner_row.setSpacing(6)
+        corner_row.setSpacing(0)
         corner_row.addWidget(self.notifications)
+        corner_row.addSpacing(6)
+        corner_row.addWidget(self.mode_dot)
         corner_row.addWidget(self.mode_label)
+        corner_row.addSpacing(10)
+        corner_row.addWidget(self.console_button)
         bar.setCornerWidget(self.corner_box, Qt.TopRightCorner)
+
+    def _build_project_header(self) -> None:
+        header = QWidget()
+        header.setObjectName("projectHeader")
+        header.setAttribute(Qt.WA_StyledBackground)
+        root = QVBoxLayout(header)
+        root.setContentsMargins(13, 6, 9, 10)
+        root.setSpacing(1)
+        row = QHBoxLayout()
+        row.setSpacing(2)
+        self.project_state = QLabel()
+        self.project_state.setObjectName("projectState")
+        self.project_state.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        row.addWidget(self.project_state, 1)
+        for action in (self.action_open, self.action_save):
+            shortcut = action.shortcut().toString(QKeySequence.NativeText)
+            action.setToolTip(f"{action.text()}  {shortcut}\n{action.toolTip()}")
+            button = QToolButton()
+            button.setObjectName("projectAction")
+            button.setDefaultAction(action)
+            button.setAccessibleName(action.text())
+            row.addWidget(button)
+        root.addLayout(row)
+        self.project_name = ElidedLabel()
+        self.project_name.setObjectName("projectName")
+        self.project_name.setTextFormat(Qt.PlainText)
+        root.addWidget(self.project_name)
+        self.sidebar_layout.insertWidget(0, header)
+
+    def _style_shell(self) -> None:
+        """重用现有动作与列表项，主题切换时不丢掉选中的页面或工具。"""
+        appearance = theme.appearance()
+        icon_size = max(16, appearance.font_size + 4)
+        self.nav.setIconSize(QSize(icon_size, icon_size))
+        self.dashboard_nav.title.setIconSize(self.nav.iconSize())
+        for row in range(self.nav.count()):
+            self._style_nav_item(self.nav.item(row))
+        self.dashboard_nav.title.setIcon(self._dashboard_nav_item.icon())
+        self.action_open.setIcon(line_icon("打开", theme.TEXT_DIM))
+        self.action_save.setIcon(line_icon("保存", theme.TEXT_DIM))
+        self.console_button.setIcon(line_icon("展开", theme.TEXT))
+        self._style_mode_label()
+        self._fit_shell()
+
+    def _fit_shell(self) -> None:
+        # 小屏把空间留给画布，大字号仍需读全最长的一级页面名。
+        font_size = theme.appearance().font_size
+        width = min(174, self.width() // 7)
+        target = max(width, 86 + 6 * font_size)
+        if self.sidebar.minimumWidth() != target:
+            self.sidebar.setFixedWidth(target)
+        # 窄窗口给最近一条操作信息留出空间，完整路径仍在工程名提示里。
+        self.status_path.setVisible(self.width() >= 58 * font_size)
+
+    def resizeEvent(self, event) -> None:  # noqa: item2
+        super().resizeEvent(event)
+        if hasattr(self, "status_path"):
+            self._fit_shell()
 
     def _menu_action(self, menu: QMenu, text: str, slot, tip: str = "") -> QAction:
         """往菜单里加一条动作。
@@ -863,28 +973,44 @@ class MainWindow(QMainWindow):
         self._log_status(f"外观已恢复默认（{theme.DEFAULT_PRESET}）")
 
     def _build_statusbar(self) -> None:
-        self.status_device = QLabel("设备 0/0 在线")
+        self.status_device = QLabel()
+        self.status_device.setObjectName("deviceCount")
         self.status_storage = ElidedLabel("归档 0 条")
         self.status_storage.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         self.status_alarms = QPushButton("报警 0")
+        self.status_alarms.setObjectName("alarmSummary")
+        self.status_alarms.setToolTip("打开报警记录")
         self.status_alarms.clicked.connect(lambda: self.nav.setCurrentRow(NAV_ITEMS.index("报警记录")))
         # 这里放的是完整工程路径，很长 —— 用会省略的标签，别让它把窗口顶宽
-        self.status_path = ElidedLabel("")
+        self.status_path = ElidedLabel("", elide=Qt.ElideMiddle)
+        self.status_path.setTextFormat(Qt.PlainText)
         self.status_last = ElidedLabel("就绪")
+        self.status_last.setTextFormat(Qt.PlainText)
+        self.status_last.setObjectName("lastEvent")
         # 现场对时间用得多：状态栏常驻一个时钟，做试验时不用切窗口看
         self.status_clock = QLabel("")
-        self.status_clock.setToolTip("当前时间（右键或工具栏「工具 → 计时器与定时赋值」可以掐表）")
+        self.status_clock.setObjectName("clock")
         bar = self.statusBar()
         bar.addWidget(self.status_device)
-        bar.addWidget(self.status_storage)
         bar.addWidget(self.status_alarms)
+        bar.addWidget(self.status_storage)
         bar.addPermanentWidget(self.status_path, 1)
-        bar.addPermanentWidget(self.status_last, 1)
+        bar.addPermanentWidget(self.status_last, 2)
         bar.addPermanentWidget(self.status_clock)
 
     def _style_mode_label(self) -> None:
-        color = theme.QUALITY_GOOD if self.engine is not None and self.engine.running else theme.TEXT_DIM
-        self.mode_label.setStyleSheet(f"color: {color}; padding-right: 10px;")
+        running = self.engine is not None and self.engine.running
+        color = theme.QUALITY_GOOD if running else theme.TEXT_DIM
+        self.mode_dot.setPixmap(line_icon("状态", color).pixmap(17, 17))
+        self.mode_label.setStyleSheet(f"color: {theme.TEXT if running else theme.TEXT_DIM};")
+        self._refresh_device_count()
+
+    def _refresh_device_count(self) -> None:
+        if self.engine is not None and self.engine.running:
+            online, total = self.engine.online_count()
+            self.status_device.setText(f"设备 {online}/{total} 在线")
+        else:
+            self.status_device.setText(f"设备 {len(self.project.devices)} 台")
 
     def _connect_bridge(self) -> None:
         self.bridge.tagsUpdated.connect(self._on_tags)
@@ -1109,7 +1235,11 @@ class MainWindow(QMainWindow):
 
     def _alarm_count_changed(self, count, unacked) -> None:
         if hasattr(self, "status_alarms"):
-            self.status_alarms.setText(f"报警 {count}（未确认 {unacked}）")
+            label = f"报警 {count}"
+            if unacked:
+                label += f"（未确认 {unacked}）"
+            self.status_alarms.setText(label)
+            self._set_flag(self.status_alarms, "attention", bool(unacked))
         rows = self.alarm_page.active_alarms()
         grouped = {}
         for record in rows:
@@ -1158,10 +1288,15 @@ class MainWindow(QMainWindow):
         """往左侧栏加一条。``data`` 决定这一条是什么：``("page", 序号)`` 或 ``("tool", 工具名)``。"""
         item = QListWidgetItem(text)
         item.setData(Qt.UserRole, data)
+        self._style_nav_item(item)
         if data[0] == "tool":
             item.setToolTip(f"工具页「{data[1]}」　右键可以移出左侧栏")
         self.nav.addItem(item)
         return item
+
+    def _style_nav_item(self, item: QListWidgetItem) -> None:
+        name = item.text() if item.data(Qt.UserRole)[0] == "page" else "工具"
+        item.setIcon(line_icon(name, theme.TEXT_DIM, theme.ACCENT))
 
     def _nav_row_of_tool(self, name: str) -> int:
         for row in range(self.nav.count()):
@@ -2243,6 +2378,36 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------- 设置
 
+    def install_external_driver(self) -> None:
+        directory = Path(self.base_dir) / PLUGIN_DIRECTORY
+        start = directory if directory.is_dir() else directory.parent
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "选择受信的外部驱动", str(start), "VVPhmi 驱动 (*.py)"
+        )
+        if not selected:
+            return
+        if QMessageBox.question(
+            self,
+            "确认启用外部驱动",
+            f"将运行此文件中的 Python 代码：\n{selected}\n\n"
+            "驱动拥有和 VVPhmi 一样的权限。请确认你信任该文件和提供者。\n"
+            "启用仅对本次运行有效。是否继续？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        try:
+            names = install_driver_plugin(Path(selected), directory)
+        except DriverError as exc:
+            QMessageBox.warning(self, "外部驱动启用失败", str(exc))
+            return
+        self.devices_page.refresh_tree()
+        text = f"已启用外部驱动：{'、'.join(names)}"
+        if self.engine is not None and self.engine.running:
+            text += "。重启采集后，该驱动的通道即可启动。"
+        self._log_status(text)
+        QMessageBox.information(self, "外部驱动已启用", text)
+
     def settings_dialog(self, tab: int | None = None) -> SettingsDialog:
         """造一个设置窗口（不 ``exec``，方便菜单/测试单独取用）。
 
@@ -2315,7 +2480,7 @@ class MainWindow(QMainWindow):
     def _refresh_appearance(self) -> None:
         """外观变了：重套样式表并**整页重造**（页面里不少颜色是构造时写进内联样式的）。"""
         self.setStyleSheet(theme.STYLESHEET)
-        self._style_mode_label()
+        self._style_shell()
         self._recreate_pages()
         self._refresh_mini_scope_styles()
         self._rebuild_keypad_dock()
@@ -2416,6 +2581,11 @@ class MainWindow(QMainWindow):
         self._load_param_history()
 
     def _update_title(self) -> None:
+        self.project_name.setText(self.project.name)
+        if self.paths.project_file:
+            self.project_name.setToolTip(f"{self.project.name}\n{self.paths.summary()}")
+        self.project_state.setText("未保存" if self._dirty or not self.paths.project_file else "当前工程")
+        self._set_flag(self.project_state, "dirty", self._dirty)
         name = os.path.basename(self.paths.project_file) if self.paths.project_file else "未保存"
         origin = (
             f" ← {os.path.basename(self.paths.origin_iprj)}" if self.paths.origin_iprj else ""
@@ -2426,6 +2596,15 @@ class MainWindow(QMainWindow):
         )
         if self.paths.project_file:
             self.status_path.setText(self.paths.summary())
+
+    @staticmethod
+    def _set_flag(widget: QWidget, name: str, value: bool) -> None:
+        """仅在状态变化时重新应用受动态属性影响的样式。"""
+        if bool(widget.property(name)) != value:
+            widget.setProperty(name, value)
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+            widget.update()
 
     def _project_open_path(self) -> str:
         return os.path.abspath(self.paths.origin_iprj or self.paths.project_file) if (
@@ -2453,10 +2632,16 @@ class MainWindow(QMainWindow):
             action.setEnabled(False)
         else:
             for path in existing:
-                action = self.recent_menu.addAction(os.path.basename(path) or path)
+                # 目录工程的文件名通常都叫 project.json，用实际工程目录名区分。
+                title = os.path.basename(path)
+                if title.lower() == project_store.PROJECT_NAME:
+                    root, _, _ = project_store.layout_of(path)
+                    title = os.path.basename(root)
+                action = self.recent_menu.addAction((title or path).replace("&", "&&"))
                 action.setToolTip(path)
+                action.setStatusTip(path)
                 action.triggered.connect(
-                    lambda _checked=False, target=path: self._open_project_path(target)
+                    lambda _checked=False, target=path: self._request_open_project(target)
                 )
             self.recent_menu.addSeparator()
             clear = self.recent_menu.addAction("清除最近记录")
@@ -2474,7 +2659,27 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "打开工程", start, IPRJ_FILTER)
         if not path:
             return
-        self._open_project_path(path)
+        self._request_open_project(path)
+
+    def _request_open_project(self, path: str) -> None:
+        if self._confirm_project_change("切换工程"):
+            self._open_project_path(path)
+
+    def _confirm_project_change(self, operation: str) -> bool:
+        """退出、切换或新建工程前，共用一次确认。保存取消或失败时保留现场。"""
+        if not self._dirty:
+            return True
+        answer = QMessageBox.question(
+            self,
+            f"{operation}前保存？",
+            f"工程「{self.project.name}」有未保存的改动。\n\n要保存后再{operation}吗？",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save,
+        )
+        if answer == QMessageBox.Save:
+            self.save_project()
+            return not self._dirty
+        return answer == QMessageBox.Discard
 
     def _open_project_path(self, path: str) -> None:
         try:
@@ -2732,9 +2937,7 @@ class MainWindow(QMainWindow):
         return result
 
     def _new_from(self, project: Project, title: str) -> None:
-        if self._dirty and QMessageBox.question(
-            self, "新建工程", "当前工程有未保存的修改，确定要新建吗？"
-        ) != QMessageBox.Yes:
+        if not self._confirm_project_change("新建工程"):
             return
         paths = project_store.create_in_workdir(project, self.workdir)
         self._swap_project(project, paths)
@@ -2889,27 +3092,43 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------- 内置仿真器
 
+    def _simulator_warning(self, title: str, message: str) -> None:
+        if self._defer_startup_windows:
+            self._pending_simulator_warning = (title, message)
+        else:
+            QMessageBox.warning(self, title, message)
+
     def _toggle_simulator(self, checked: bool) -> None:
         if not checked:
+            running = any(sim is not None for sim in (
+                self._simulator, self._can_sim, self._iec61850_sim, self._s7_sim
+            ))
             if self._simulator is not None:
                 self._simulator.stop()
                 self._simulator = None
-                self._log_status("内置仿真器已停止")
             self._stop_extra_simulators()
+            if running:
+                self._log_status("内置仿真器已停止")
+            return
+
+        channel = next(
+            (c for c in self.project.channels if c.enabled and c.driver == "modbus" and c.link == "tcp"),
+            None,
+        )
+        if channel is None:
+            self._start_extra_simulators()
+            if self._can_sim is None and self._iec61850_sim is None and self._s7_sim is None:
+                self.action_sim.setChecked(False)
             return
 
         try:
             from tools.modbus_sim import ModbusTcpSimulator
         except ImportError as exc:
             self.action_sim.setChecked(False)
-            QMessageBox.warning(self, "无法启动", f"找不到仿真器模块：{exc}")
+            self._simulator_warning("无法启动", f"找不到仿真器模块：{exc}")
             return
 
-        port = 5020
-        for channel in self.project.channels:
-            if channel.driver == "modbus" and channel.link == "tcp":
-                port = int(channel.options.get("port", 5020))
-                break
+        port = int(channel.options.get("port", 5020))
 
         try:
             self._simulator = ModbusTcpSimulator("127.0.0.1", port, verbose=False)
@@ -2922,7 +3141,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self._simulator = None
             self.action_sim.setChecked(False)
-            QMessageBox.warning(self, "启动失败", f"端口 {port} 可能被占用：{exc}")
+            self._simulator_warning("启动失败", f"端口 {port} 可能被占用：{exc}")
             return
         try:
             from icomm.core import samples as sample_pack
@@ -2938,22 +3157,26 @@ class MainWindow(QMainWindow):
     # -------------------------------------------------- CAN / 61850 / S7 仿真装置
 
     def _start_extra_simulators(self) -> None:
-        """按工程里用到的协议，顺带把 CAN / 61850 / S7 的仿真装置也起起来。
-
-        为什么要一起起：工程里通道的协议是配好的，演示时不该再让人手动开三个窗口。
-        只起"工程里真有这种通道"的那些 —— Modbus 工程不会被塞一堆无关的仿真进程。
-        """
-        drivers = {channel.driver for channel in self.project.channels}
+        """每个协议选第一个启用的仿真通道，禁止把仿真报文送到真实 CAN 接口。"""
+        channels = {}
+        for channel in self.project.channels:
+            if not channel.enabled or channel.driver not in ("can", "iec61850", "s7"):
+                continue
+            if channel.driver == "can" and str(channel.options.get("backend", "")).strip().lower() != "virtual":
+                continue
+            channels.setdefault(channel.driver, channel)
+        if not channels and self._simulator is None:
+            self._log_status("未启动仿真器，请启用 Modbus TCP、CAN 虚拟总线、IEC 61850 或 S7 通道")
+            return
         notes: list[str] = []
 
-        if "can" in drivers and self._can_sim is None:
+        if "can" in channels and self._can_sim is None:
             try:
                 from tools.can_sim import CanSimulator
 
-                channel = next(c for c in self.project.channels if c.driver == "can")
-                options = dict(channel.options or {})
+                options = channels["can"].options
                 self._can_sim = CanSimulator(
-                    interface=str(options.get("backend") or "virtual"),
+                    interface="virtual",
                     channel=str(options.get("channel") or "vvp"),
                     bitrate=int(options.get("bitrate") or 500000),
                 )
@@ -2963,18 +3186,17 @@ class MainWindow(QMainWindow):
                 self._can_sim = None
                 self._log_status(f"CAN 仿真器没起来：{exc}")
 
-        if "iec61850" in drivers and self._iec61850_sim is None:
+        if "iec61850" in channels and self._iec61850_sim is None:
             try:
                 from tools.iec61850_sim import Iec61850Simulator
 
-                channel = next(c for c in self.project.channels if c.driver == "iec61850")
-                options = dict(channel.options or {})
+                options = channels["iec61850"].options
                 port = int(options.get("port") or 0)
                 # 真机端口一般是 102：仿真器不要去抢（Windows 上 102 还要管理员权限），
                 # 换一个邻近的端口，用户把通道端口改成它就能看数据
                 listen = port if port not in (102, 0) else 8102
                 self._iec61850_sim = Iec61850Simulator(
-                    port=listen, ied_name=str(options.get("ied_name") or "VVPSIM")
+                    host="127.0.0.1", port=listen, ied_name=str(options.get("ied_name") or "VVPSIM")
                 )
                 self._iec61850_sim.start()
                 notes.append(f"IEC 61850 装置（{self._iec61850_sim.address}）")
@@ -2982,20 +3204,17 @@ class MainWindow(QMainWindow):
                 self._iec61850_sim = None
                 self._log_status(f"61850 仿真器没起来：{exc}")
 
-        if "s7" in drivers and self._s7_sim is None:
+        if "s7" in channels and self._s7_sim is None:
             try:
                 from tools.s7_sim import S7Simulator
 
-                channel = next(c for c in self.project.channels if c.driver == "s7")
-                options = dict(channel.options or {})
+                options = channels["s7"].options
                 port = int(options.get("port") or 0)
                 # 端口 102 是 S7 的正经端口，仿真器不要去抢真机的位置
                 # （Windows 上低端口还可能要管理员权限），换一个高位端口，
                 # 用户把通道端口改成它就能看数据
                 listen = port if port not in (102, 0) else 10102
-                self._s7_sim = S7Simulator(
-                    host=str(options.get("host") or "127.0.0.1"), port=listen
-                )
+                self._s7_sim = S7Simulator(host="127.0.0.1", port=listen)
                 self._s7_sim.start()
                 notes.append(f"S7 仿真 PLC（{self._s7_sim.address}，机架 0 插槽 1）")
             except Exception as exc:  # noqa: BLE001
@@ -3003,7 +3222,7 @@ class MainWindow(QMainWindow):
                 self._log_status(f"S7 仿真器没起来：{exc}")
 
         if notes:
-            self._log_status("已顺带启动：" + "、".join(notes))
+            self._log_status("已启动仿真器：" + "、".join(notes))
 
     def _stop_extra_simulators(self) -> None:
         for name in ("_can_sim", "_iec61850_sim", "_s7_sim"):
@@ -3023,22 +3242,21 @@ class MainWindow(QMainWindow):
         self.status_clock.setText(time.strftime("%H:%M:%S", now))
         self.status_clock.setToolTip(
             f"当前时间：{time.strftime('%Y-%m-%d %H:%M:%S', now)}"
-            "　（工具栏「工具 → 计时器与定时赋值」可掐表并定时给点位写值）"
+            "　（菜单「工具 → 计时器与定时赋值」可掐表并定时给点位写值）"
         )
 
     def _refresh_status(self) -> None:
         if self.engine is None:
             return
-        online, total = self.engine.online_count()
-        self.status_device.setText(f"设备 {online}/{total} 在线")
+        self._refresh_device_count()
         if self.storage is not None:
             try:
                 stats = self.storage.stats()
             except Exception:
                 stats = {}
             text = (
-                f"归档 {stats.get('history', 0)} / 报警 {stats.get('alarms', 0)}"
-                f" / 录波 {stats.get('waveforms', 0)}"
+                f"归档 {stats.get('history', 0)}  ·  历史报警 {stats.get('alarms', 0)}"
+                f"  ·  录波 {stats.get('waveforms', 0)}"
             )
             if self.storage.dropped:
                 text += f" / 丢弃 {self.storage.dropped}"
@@ -3078,21 +3296,12 @@ class MainWindow(QMainWindow):
         self._exec_about_dialog(ManualDialog)
 
     def closeEvent(self, event) -> None:  # noqa: item2
+        # 不要让下面 finally 中的默认关闭处理重新接受已取消的事件。
+        if self.settings.confirm_on_exit and not self._confirm_project_change("退出"):
+            event.ignore()
+            return
         try:
-            if self.settings.confirm_on_exit and self._dirty:
-                answer = QMessageBox.question(
-                    self,
-                    "退出前保存？",
-                    f"工程「{self.project.name}」有未保存的改动。\n\n要保存后再退出吗？",
-                    QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
-                    QMessageBox.Save,
-                )
-                if answer == QMessageBox.Cancel:
-                    event.ignore()
-                    return
-                if answer == QMessageBox.Save:
-                    self.save_project()
-
+            self.agent.stop()
             self.scope_page.external_scope.shutdown()
             self._close_point_watches()
             # 浮动控制面板要先关掉：Qt.Tool 窗口会让进程一直不退出
@@ -3104,6 +3313,7 @@ class MainWindow(QMainWindow):
                 self.engine.stop()
             if self._simulator is not None:
                 self._simulator.stop()
+            self._stop_extra_simulators()
             try:
                 self._remember_window_geometry()
                 app_settings.save_settings(self.settings, self.base_dir)

@@ -86,6 +86,7 @@ class ScopePage(QWidget):
         self._frozen = False  # 单次触发后冻结显示
         #: 通道列表是否列出工程里的全部点位（否则只列标了"示波器=是"的）
         self._show_all = False
+        self._list_fallback = False
         self._preferences = None
         self._restoring_view = False
         self.output_path: Callable[[str, str], str] | None = None
@@ -233,6 +234,8 @@ class ScopePage(QWidget):
         row1.setSpacing(6)
         row1.addWidget(QLabel("时基"))
         self.timebase_combo = QComboBox()
+        # 首帧到达后会从秒/格切换为“全长（… 点）”，不能沿用首次显示时的窄宽度。
+        self.timebase_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.timebase_combo.setAccessibleName("时基")
         self.timebase_combo.setToolTip("全长显示单帧；多帧按接收时间展示近期录波。")
         for label, seconds in TIMEBASES:
@@ -339,10 +342,10 @@ class ScopePage(QWidget):
         export = QPushButton("导出选中录波…")
         export.clicked.connect(self._export_selected_history)
         row.addWidget(export)
-        row.addStretch(1)
         self.history_hint = ElidedLabel("没有录波数据：请给数组点位勾上「录波」并启动采集")
         self.history_hint.setStyleSheet(f"color: {theme.TEXT_DIM};")
-        row.addWidget(self.history_hint)
+        self.history_hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row.addWidget(self.history_hint, 1)
         layout.addLayout(row)
 
         self.history_table = QTableWidget(0, 5)
@@ -372,6 +375,11 @@ class ScopePage(QWidget):
             self.view_mode.addItem(label, mode)
         self.view_mode.currentIndexChanged.connect(self._apply_view_mode)
         row.addWidget(self.view_mode)
+        self.legend = QCheckBox("通道图例")
+        self.legend.setChecked(True)
+        self.legend.setToolTip("隐藏图例可查看左上角的波形，光标位置和时基保持不变。")
+        self.legend.toggled.connect(self._apply_legend)
+        row.addWidget(self.legend)
         actions = QPushButton("视图操作")
         menu = QMenu(actions)
         for label, command in (
@@ -780,11 +788,13 @@ class ScopePage(QWidget):
             return ""
         return f"约 {min(intervals)} ms/点"
 
-    def _display_hint(self, entries: list[tuple], visible: int, fallback: bool) -> str:
+    def _display_hint(self) -> str:
         """说清楚现在是"波形"还是"瞬时值"，以及为什么这么显示。"""
-        arrays = sum(1 for _device, point in entries if point.is_array)
-        scope = "全部点位" if (self._show_all or fallback) else "已标记点位"
-        parts = [f"{scope} {len(entries)} 个可选，已选 {visible} 个"]
+        channels = self._channels.values()
+        visible = sum(channel.visible for channel in channels)
+        arrays = sum(channel.is_array for channel in channels)
+        scope = "全部点位" if (self._show_all or self._list_fallback) else "已标记点位"
+        parts = [f"{scope} {len(channels)} 个可选，已选 {visible} 个"]
         if arrays:
             parts.append(f"含 {arrays} 个波形点位：选波形点位画整段波形")
         else:
@@ -800,7 +810,7 @@ class ScopePage(QWidget):
                     f"注意：每格只有约 {cheap:.0f} 个点，曲线会很稀 —— "
                     "把设备的轮询周期调小，或把时基调大"
                 )
-        if fallback:
+        if self._list_fallback:
             parts.append("没有点位标「示波器」，先按全部点位列出")
         return "　｜　".join(parts)
 
@@ -833,7 +843,7 @@ class ScopePage(QWidget):
         for pid in [pid for pid in self._channels if pid not in keep]:
             self._channels.pop(pid, None)
 
-        entries, fallback = self._entries_for_list()
+        entries, self._list_fallback = self._entries_for_list()
         self._palette_indices = scope_palette_indices(self.project)
         view = self.project.scope_view
         declared = {point_id(device.name, point.name) for device, point in entries}
@@ -886,8 +896,7 @@ class ScopePage(QWidget):
             if index >= 0:
                 self.timebase_combo.setCurrentIndex(index)
         self._apply_timebase()
-        visible = sum(1 for channel in self._channels.values() if channel.visible)
-        self.hint.setText(self._display_hint(entries, visible, fallback))
+        self.hint.setText(self._display_hint())
 
     def add_point(self, pid: str) -> bool:
         """把任意点位加进示波器并显示。
@@ -929,27 +938,43 @@ class ScopePage(QWidget):
         channel = self._channels.get(pid)
         if channel is None:
             return
-        channel.visible = channel.view.visible = item.checkState() == Qt.Checked
-        self.viewChanged.emit()
-        if not channel.visible:
-            channel.clear_frames()
-        self._rebuild_timebase_items()
-        self._refresh_trigger_sources()
-        self.canvas.update()
+        self._set_visible(channel, item.checkState() == Qt.Checked)
+        self._selection_changed()
 
     def _set_all(self, visible: bool) -> None:
-        for index in range(self.channel_list.count()):
-            item = self.channel_list.item(index)
-            item.setCheckState(Qt.Checked if visible else Qt.Unchecked)
+        self._select_channels(lambda _: visible)
 
     def _select_kind(self, kind: str) -> None:
-        for index in range(self.channel_list.count()):
-            item = self.channel_list.item(index)
-            pid = item.data(Qt.UserRole)
-            channel = self._channels.get(pid)
-            item.setCheckState(
-                Qt.Checked if channel and channel.kind == kind else Qt.Unchecked
-            )
+        self._select_channels(lambda channel: channel.kind == kind)
+
+    def _select_channels(self, selected: Callable[[ScopeChannel], bool]) -> None:
+        # 批量勾选只重建一次时基和触发源，避免逐项清空再填充整个下拉框。
+        changed = False
+        with QSignalBlocker(self.channel_list):
+            for index in range(self.channel_list.count()):
+                item = self.channel_list.item(index)
+                channel = self._channels[item.data(Qt.UserRole)]
+                visible = selected(channel)
+                if visible != channel.visible:
+                    self._set_visible(channel, visible)
+                    item.setCheckState(Qt.Checked if visible else Qt.Unchecked)
+                    changed = True
+        if changed:
+            self._selection_changed()
+
+    @staticmethod
+    def _set_visible(channel: ScopeChannel, visible: bool) -> None:
+        channel.visible = channel.view.visible = visible
+        if not visible:
+            channel.clear_frames()
+
+    def _selection_changed(self) -> None:
+        self._rebuild_timebase_items()
+        self._refresh_trigger_sources()
+        if not self._frozen:  # 暂停和单次触发期间保留恢复采集的提示。
+            self.hint.setText(self._display_hint())
+        self.canvas.update()
+        self.viewChanged.emit()
 
     def _refresh_trigger_sources(self) -> None:
         current = self.trigger_source.currentData()
@@ -1106,6 +1131,7 @@ class ScopePage(QWidget):
         self._timebase_signature = None
         self.auto_y.setChecked(True)
         self.cursors.setChecked(True)
+        self.legend.setChecked(True)
         self.trigger_mode.setCurrentIndex(0)
         self.trigger_edge.setCurrentIndex(0)
         self.trigger_level.setValue(0.0)
@@ -1149,6 +1175,10 @@ class ScopePage(QWidget):
 
     def _apply_cursors(self) -> None:
         self.canvas.show_cursors = self.cursors.isChecked()
+        self.canvas.update()
+
+    def _apply_legend(self, visible: bool) -> None:
+        self.canvas.show_legend = visible
         self.canvas.update()
 
     def _clear(self) -> None:

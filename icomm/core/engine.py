@@ -37,16 +37,43 @@ LogCallback = Callable[[str, str, str], None]
 RECONNECT_INTERVAL_S = 3.0
 
 
-class WriteRequest:
-    __slots__ = ("pid", "device", "point", "value", "done", "error")
+def _write_error(exc: Exception) -> str:
+    """空字符串表示写入成功。驱动抛出无消息的异常时保留异常类型。"""
+    return str(exc).strip() or type(exc).__name__ or "写入失败"
 
-    def __init__(self, pid: str, device: DeviceDef, point: PointDef, value: Any) -> None:
+
+class WriteRequest:
+    __slots__ = ("pid", "device", "point", "value", "done", "error",
+                 "deadline", "_started", "_cancelled", "_lock")
+
+    def __init__(
+        self, pid: str, device: DeviceDef, point: PointDef, value: Any,
+        deadline: float = float("inf"),
+    ) -> None:
         self.pid = pid
         self.device = device
         self.point = point
         self.value = value
         self.done = threading.Event()
         self.error = ""
+        self.deadline = deadline
+        self._started = False
+        self._cancelled = False
+        self._lock = threading.Lock()
+
+    def try_start(self) -> bool:
+        with self._lock:
+            if self._cancelled or time.monotonic() >= self.deadline:
+                return False
+            self._started = True
+            return True
+
+    def cancel_on_timeout(self) -> str:
+        with self._lock:
+            if self._started:
+                return "写入超时，驱动已接手，设备结果未确认"
+            self._cancelled = True
+            return "写入超时，未交给驱动"
 
 
 class PeriodicWrite:
@@ -129,16 +156,22 @@ class _ChannelWorker:
     def _run(self) -> None:
         try:
             self.driver = create_driver(self.channel)
+            self.driver.set_project(self.engine.project)
+            self.driver.set_callbacks(
+                on_frame=self._emit_frame,
+                on_log=self._emit_log,
+                on_values=self._on_driver_values,
+            )
         except Exception as exc:
+            self._emit_log("error", f"驱动 '{self.channel.driver}' 初始化失败：{exc}")
             self._mark_all_error(str(exc))
+            if self.driver is not None:
+                try:
+                    self.driver.close()
+                except Exception as close_error:
+                    self._emit_log("error", f"关闭驱动失败：{close_error}")
+                self.driver = None
             return
-
-        self.driver.set_project(self.engine.project)
-        self.driver.set_callbacks(
-            on_frame=lambda direction, text: self._emit_frame(direction, text),
-            on_log=lambda level, message: self._emit_log(level, message),
-            on_values=self._on_driver_values,
-        )
 
         next_due = {d.name: 0.0 for d in self.devices}
 
@@ -283,8 +316,8 @@ class _ChannelWorker:
                 self.driver.write_point(device, point, task.value)
             except Exception as exc:
                 task.failed += 1
-                task.last_error = str(exc)
-                self._emit_log("error", f"持续发送 {task.pid} 失败：{exc}")
+                task.last_error = _write_error(exc)
+                self._emit_log("error", f"持续发送 {task.pid} 失败：{task.last_error}")
             else:
                 task.sent += 1
                 task.last_error = ""
@@ -340,11 +373,15 @@ class _ChannelWorker:
             if req.device.name != device.name:
                 pending.append(req)
                 continue
+            if not req.try_start():
+                req.error = req.cancel_on_timeout()
+                req.done.set()
+                continue
             try:
                 self.driver.write_point(device, req.point, req.value)
             except Exception as exc:
-                req.error = str(exc)
-                self._emit_log("error", f"{device.name}.{req.point.name} 写入失败：{exc}")
+                req.error = _write_error(exc)
+                self._emit_log("error", f"{device.name}.{req.point.name} 写入失败：{req.error}")
             req.done.set()
 
         for req in pending:
@@ -434,8 +471,10 @@ class AcquisitionEngine:
                 )
                 continue
             if channel.driver not in driver_names():
+                error = f"未安装驱动 {channel.driver}"
+                self.log("error", error, channel.name)
                 for device in devices:
-                    self.mark_device_error(device, f"未安装驱动 {channel.driver}")
+                    self.mark_device_error(device, error)
                 continue
             worker = _ChannelWorker(self, channel, devices)
             self._workers[channel.name] = worker
@@ -494,10 +533,11 @@ class AcquisitionEngine:
         if worker is None:
             return False, "通道未运行"
 
-        req = WriteRequest(pid, device, point, value)
+        deadline = time.monotonic() + timeout
+        req = WriteRequest(pid, device, point, value, deadline)
         worker.writes.put(req)
-        if not req.done.wait(timeout):
-            return False, "写入超时"
+        if not req.done.wait(max(0.0, deadline - time.monotonic())):
+            return False, req.cancel_on_timeout()
         if req.error:
             return False, req.error
         self.tags.update(pid, value, QUALITY_GOOD)

@@ -579,7 +579,11 @@ class ChannelDef:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ChannelDef":
         channel = _build(cls, data)
-        if not channel.options:
+        if (
+            "options" not in data
+            or not isinstance(channel.options, dict)
+            or (channel.driver == "modbus" and not channel.options)
+        ):
             channel.options = default_channel_options(channel.link)
         # 旧工程没有 options_by_link：把当前这套参数归到当前链路名下，切走再切回来仍在
         channel.options_by_link.setdefault(channel.link, dict(channel.options))

@@ -33,6 +33,13 @@ import weakref
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
+try:
+    from .resources import register_control_icons
+except ImportError:  # 纯逻辑环境仍可在未安装 Qt 时读写主题
+    pass
+else:
+    register_control_icons()
+
 # --------------------------------------------------------------- 调色板
 
 
@@ -896,7 +903,7 @@ QToolBar {{
     padding: {toolbar_pad}px;
     spacing: {toolbar_spacing}px;
 }}
-/* 菜单栏就是最上面那一行：菜单在左，采集启停与运行状态在右（见 MainWindow._build_menus） */
+/* 菜单在左，通知、运行状态与控制台入口在右 */
 QMenuBar#mainMenuBar {{
     background: {bg_panel};
     border: none;
@@ -907,33 +914,66 @@ QMenuBar#mainMenuBar {{
 QMenuBar#mainMenuBar::item {{
     background: transparent;
     color: {text};
-    padding: 4px 10px;
+    padding: 4px {menu_pad}px;
     border-radius: 4px;
 }}
 QMenuBar#mainMenuBar::item:selected {{ background: {button_hover}; }}
 QMenuBar#mainMenuBar::item:pressed {{ background: {button_pressed}; }}
-QWidget#runControls QToolButton {{
+QMenu {{
+    font-family: {font_family}, "Segoe UI Symbol";
+    background: {bg_panel};
+    border: 1px solid {border};
+    padding: 4px;
+}}
+QMenu::item {{
+    background: transparent;
+    padding: {input_v}px 24px {input_v}px 26px;
+    border-radius: 4px;
+}}
+QMenu::item:selected {{ background: {table_selection}; color: {text}; }}
+QMenu::item:disabled {{ color: {button_disabled_text}; }}
+QMenu::separator {{ height: 1px; background: {border}; margin: 4px 8px; }}
+QWidget#menuCorner, QWidget#menuCorner > QWidget {{ background: {bg_panel}; }}
+QToolButton#consoleMenu, QToolButton#projectAction {{
     background: transparent;
     border: 1px solid transparent;
-    border-radius: 4px;
-    padding: 4px 9px;
+    border-radius: 5px;
+    padding: {input_v}px;
     color: {text};
 }}
-QWidget#runControls QToolButton:hover {{
-    background: {button_hover};
+QToolButton#consoleMenu {{
+    background: {bg_card};
     border-color: {border};
+    padding: 3px 7px;
+    font-weight: 600;
 }}
-QWidget#runControls QToolButton:pressed {{
+QToolButton#consoleMenu::menu-indicator {{ image: none; }}
+QToolButton#consoleMenu:hover, QToolButton#projectAction:hover {{
+    background: {button_hover};
+    border-color: {accent};
+}}
+QToolButton#consoleMenu:pressed, QToolButton#projectAction:pressed {{
     background: {button_pressed};
     border-color: {accent};
 }}
-QWidget#runControls QToolButton:checked {{
-    background: {accent};
+QToolButton#consoleMenu:focus, QToolButton#projectAction:focus {{
     border-color: {accent};
-    color: #ffffff;
 }}
-QWidget#runControls QToolButton:disabled {{ color: {button_disabled_text}; }}
-QWidget#runControls QLabel {{ background: transparent; }}
+QWidget#projectHeader {{
+    background: {bg_panel};
+    border-right: 1px solid {border};
+    border-bottom: 1px solid {border};
+}}
+QLabel#projectName, QLabel#projectState {{
+    background: transparent;
+    color: {text_dim};
+}}
+QLabel#projectName {{
+    font-weight: 600;
+    font-size: {project_size}px;
+    color: {text};
+}}
+QLabel#projectState[dirty="true"] {{ color: {quality_stale}; font-weight: 600; }}
 QLabel#appTitle {{
     font-size: {title_size}px;
     font-weight: 600;
@@ -953,12 +993,12 @@ QListWidget#nav::item {{
     color: {text_dim};
     border-left: 3px solid transparent;
 }}
+QListWidget#nav::item:hover {{ color: {text}; background: {button_hover}; }}
 QListWidget#nav::item:selected {{
-    background: {bg_card};
+    background: {nav_selected};
     color: {text};
     border-left: 3px solid {accent};
 }}
-QListWidget#nav::item:hover {{ color: {text}; }}
 
 QWidget#sourceNavEntry {{ background: {bg_panel}; }}
 QFrame#watchCardSelection[selected="true"] {{
@@ -973,20 +1013,21 @@ QPushButton#sourceNavTitle, QPushButton#sourceNavOption {{
     border-left: 3px solid transparent;
     border-radius: 0;
 }}
-QPushButton#sourceNavTitle {{ padding: {nav_item_v}px {nav_item_h}px; }}
+QPushButton#sourceNavTitle {{ padding: {nav_item_v}px {source_nav_h}px; }}
 QPushButton#sourceNavOption {{
     padding: {source_nav_sub_v}px {nav_item_h}px {source_nav_sub_v}px {source_nav_sub_indent}px;
-}}
-QPushButton#sourceNavTitle:checked, QPushButton#sourceNavOption:checked {{
-    background: {bg_card};
-    color: {text};
-    border-left-color: {accent};
 }}
 QPushButton#sourceNavTitle:hover, QPushButton#sourceNavOption:hover,
 QPushButton#sourceNavTitle:focus, QPushButton#sourceNavOption:focus {{
     background: {button_hover};
     color: {text};
 }}
+QPushButton#sourceNavTitle:checked, QPushButton#sourceNavOption:checked {{
+    background: {nav_selected};
+    color: {text};
+    border-left-color: {accent};
+}}
+QPushButton#sourceNavOption:checked {{ background: {bg_card}; }}
 
 QPushButton {{
     background: {bg_card};
@@ -996,23 +1037,29 @@ QPushButton {{
     color: {text};
 }}
 QPushButton:hover {{ background: {button_hover}; }}
+QPushButton:focus {{ border-color: {accent}; }}
 QPushButton:pressed {{ background: {button_pressed}; border-color: {accent}; }}
 QPushButton:disabled {{ color: {button_disabled_text}; border-color: {button_disabled_border}; }}
 QPushButton#primary {{
     background: {accent};
     border-color: {accent};
-    color: #ffffff;
+    color: {on_accent};
     font-weight: 600;
 }}
-QPushButton#primary:hover {{ background: {accent_hover}; }}
-QPushButton#primary:pressed {{ background: {accent_alt}; border-color: {text}; }}
+QPushButton#primary:hover {{ background: {accent_hover}; color: {on_accent_hover}; }}
+QPushButton#primary:pressed {{ background: {accent_alt}; border-color: {text}; color: {on_accent_alt}; }}
 QPushButton#danger {{
     background: {danger};
     border-color: {danger};
-    color: #ffffff;
+    color: {on_danger};
 }}
-QPushButton#danger:hover {{ background: {danger_hover}; }}
-QPushButton#danger:pressed {{ background: {danger}; border-color: {text}; }}
+QPushButton#danger:hover {{ background: {danger_hover}; color: {on_danger_hover}; }}
+QPushButton#danger:pressed {{ background: {danger}; border-color: {text}; color: {on_danger}; }}
+QPushButton#primary:disabled, QPushButton#danger:disabled {{
+    background: {bg_card};
+    color: {button_disabled_text};
+    border-color: {button_disabled_border};
+}}
 /* 小窗口控制面板上的按键：描边突出，方便盲操 */
 QPushButton#controlKey {{
     background: {bg_input};
@@ -1021,11 +1068,11 @@ QPushButton#controlKey {{
     font-weight: 600;
     padding: {key_v}px {key_h}px;
 }}
-QPushButton#controlKey:hover {{ background: {accent}; color: #ffffff; }}
+QPushButton#controlKey:hover {{ background: {accent}; color: {on_accent}; }}
 QPushButton#controlKey:pressed {{
     background: {accent_alt};
     border-color: {text};
-    color: #ffffff;
+    color: {on_accent_alt};
 }}
 QPushButton#controlKey:disabled {{ border-color: {button_disabled_border}; color: {button_disabled_text}; }}
 
@@ -1049,6 +1096,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
     border-radius: 4px;
     padding: {input_v}px {input_h}px;
     selection-background-color: {accent};
+    selection-color: {on_accent};
 }}
 /* 数字框右侧有上下调节按钮，文本区要让开宽度，否则数字会被按钮压住 */
 QSpinBox, QDoubleSpinBox {{ padding-right: 24px; }}
@@ -1059,9 +1107,10 @@ QComboBox QAbstractItemView {{
     background: {bg_card};
     border: 1px solid {border};
     selection-background-color: {accent};
+    selection-color: {on_accent};
 }}
 
-/* 数字框的上下调节按钮：默认样式在深色主题下会渲染成怪异的圆圈，这里显式画三角箭头 */
+/* 只替换箭头图形，保持 Qt 的原生点击、长按连调和隐藏按钮行为。 */
 QSpinBox::up-button, QDoubleSpinBox::up-button {{
     subcontrol-origin: border;
     subcontrol-position: top right;
@@ -1085,18 +1134,18 @@ QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
     background: {input_button_hover};
 }}
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
-    image: none;
-    width: 0; height: 0;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-bottom: 5px solid {text};
+    image: url(:/vvphmi-controls/up-{arrow_ink}.xpm);
+    width: 10px; height: 6px;
 }}
 QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
-    image: none;
-    width: 0; height: 0;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid {text};
+    image: url(:/vvphmi-controls/down-{arrow_ink}.xpm);
+    width: 10px; height: 6px;
+}}
+QSpinBox::up-arrow:hover, QDoubleSpinBox::up-arrow:hover {{
+    image: url(:/vvphmi-controls/up-{arrow_hover_ink}.xpm);
+}}
+QSpinBox::down-arrow:hover, QDoubleSpinBox::down-arrow:hover {{
+    image: url(:/vvphmi-controls/down-{arrow_hover_ink}.xpm);
 }}
 
 QTableWidget, QTableView {{
@@ -1133,7 +1182,21 @@ QTabBar::tab:selected {{ background: {bg_card}; color: {text}; }}
 
 QStatusBar {{ background: {bg_panel}; border-top: 1px solid {border}; color: {text_dim}; }}
 QStatusBar::item {{ border: none; }}
-QStatusBar QLabel {{ background: transparent; color: {text_dim}; padding: 0 10px; }}
+QStatusBar QLabel {{ background: transparent; color: {text_dim}; padding: 0 6px; }}
+QStatusBar QLabel#deviceCount, QStatusBar QLabel#lastEvent {{ color: {text}; }}
+QStatusBar QLabel#clock {{ color: {text}; font-weight: 600; padding: 0 9px; }}
+QPushButton#alarmSummary {{
+    background: {bg_card};
+    border-color: {border};
+    padding: 3px {input_h}px;
+}}
+QPushButton#alarmSummary[attention="true"] {{
+    background: {danger};
+    border-color: {danger};
+    color: {on_danger};
+    font-weight: 600;
+}}
+QPushButton#alarmSummary:hover, QPushButton#alarmSummary:focus {{ border-color: {accent}; }}
 
 QScrollArea {{ border: none; }}
 QSplitter::handle {{ background: {border}; }}
@@ -1152,7 +1215,24 @@ QCheckBox::indicator, QRadioButton::indicator {{
     border-radius: 3px;
     background: {bg_input};
 }}
-QCheckBox::indicator:checked {{ background: {accent}; border-color: {accent}; }}
+QCheckBox::indicator:checked, QCheckBox::indicator:indeterminate {{
+    background: {accent};
+    border-color: {accent};
+    image: url(:/vvphmi-controls/check-{check_ink}.xpm);
+}}
+QCheckBox::indicator:indeterminate {{ image: url(:/vvphmi-controls/mixed-{check_ink}.xpm); }}
+QCheckBox::indicator:unchecked:hover, QCheckBox::indicator:unchecked:focus {{
+    border-color: {accent};
+}}
+QCheckBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{ color: {button_disabled_text}; }}
+QCheckBox::indicator:checked:disabled, QCheckBox::indicator:indeterminate:disabled {{
+    background: {button_disabled_border};
+    border-color: {border};
+    image: url(:/vvphmi-controls/check-{disabled_ink}.xpm);
+}}
+QCheckBox::indicator:indeterminate:disabled {{
+    image: url(:/vvphmi-controls/mixed-{disabled_ink}.xpm);
+}}
 /* 单选钮：方框是勾选框的样子，圆点才是单选钮 —— 早先只写了勾选框的 :checked，
    结果"已选中"的单选钮和未选中的长得一模一样（电价单一/分时那种二选一根本看不出选了哪个） */
 QRadioButton::indicator {{ border-radius: 7px; }}
@@ -1175,24 +1255,59 @@ QFrame#controlPanel {{
 """
 
 
+def _rgb(color: str) -> tuple[int, int, int]:
+    """取 Qt 十六进制颜色的 RGB 分量，兼容短写和带透明度的颜色。"""
+    body = color.strip().lstrip("#")
+    if len(body) in (3, 4):
+        body = "".join(c * 2 for c in body)
+    rgb = int(body[-6:], 16)
+    return rgb >> 16, (rgb >> 8) & 255, rgb & 255
+
+
+def contrast_text(background: str) -> str:
+    """按相对亮度选择对比度更高的黑字或白字。"""
+    def linear(n: int) -> float:
+        c = n / 255
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = map(linear, _rgb(background))
+    luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    black_contrast = (luminance + 0.05) / 0.05
+    white_contrast = 1.05 / (luminance + 0.05)
+    return "#000000" if black_contrast >= white_contrast else "#ffffff"
+
+
 def build_stylesheet(appearance: Appearance) -> str:
     """按外观设置生成全局样式表。"""
     values = appearance.palette.to_dict()
     values.pop("name", None)
+    for key in ("accent", "accent_hover", "accent_alt", "danger", "danger_hover"):
+        values[f"on_{key}"] = contrast_text(values[key])
+    for key, background in (
+        ("arrow_ink", "input_button_bg"), ("arrow_hover_ink", "input_button_hover"),
+        ("check_ink", "accent"), ("disabled_ink", "button_disabled_border"),
+    ):
+        values[key] = "black" if contrast_text(values[background]) == "#000000" else "white"
+    mixed = zip(_rgb(values["bg_panel"]), _rgb(values["accent"]))
+    nav_selected = "#" + "".join(f"{round(base * 0.85 + accent * 0.15):02x}" for base, accent in mixed)
     return _TEMPLATE.format(
         font_family=appearance.font_family,
         font_size=appearance.font_size,
+        project_size=appearance.font_size + 1,
+        nav_selected=nav_selected,
         reading_size=appearance.font_size * 2,
         title_size=appearance.font_size + 3,
         # 内边距按密度缩放
         toolbar_pad=appearance.px(6),
         toolbar_spacing=appearance.px(6),
+        menu_pad=min(8, 24 - appearance.font_size),
         title_pad=appearance.px(8),
         nav_top=appearance.px(8),
-        nav_item_v=appearance.px(11),
-        nav_item_h=appearance.px(16),
+        nav_item_v=appearance.px(9),
+        nav_item_h=appearance.px(11),
+        source_nav_h=appearance.px(11) + 3,
         source_nav_sub_v=appearance.px(4),
-        source_nav_sub_indent=appearance.px(30),
+        source_nav_sub_indent=appearance.px(11) + 25,
         btn_v=appearance.px(6),
         btn_h=appearance.px(14),
         key_v=appearance.px(10),

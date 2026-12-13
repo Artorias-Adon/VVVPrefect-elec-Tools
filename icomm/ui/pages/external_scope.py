@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ...core.settings import startup_scope_endpoint
 from ...external_scope import Frame, Identity, SCOPE_PROFILES, UnsupportedScope, match_profile, read_frame, read_identity
 from ..scope_canvas import DIV_X, ScopeCanvas, ScopeChannel, format_seconds
 
@@ -48,7 +49,7 @@ _AUTHOR_URL = "https://github.com/Artorias-Adon/VVVPrefect-elec-Tools/issues"
 class ExternalScopePane(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._request: tuple[Queue, str, int, int | None] | None = None
+        self._request: tuple[Queue, str, int, int | None, bool] | None = None
         self._supported: bool | None = None
         self._identity: Identity | None = None
         self._manual_profile: str | None = None
@@ -199,24 +200,41 @@ class ExternalScopePane(QWidget):
         self.profile_button.setVisible(manual)
         self.profile_button.setEnabled(manual and ready)
 
-    def _start_request(self, channel: int | None) -> None:
+    def identify_at_startup(self, host: str, port: int) -> None:
+        """只查询明确配置的一个地址。保留当前页面，未知型号留给用户手动选择。"""
+        endpoint = startup_scope_endpoint(host, port)
+        if endpoint is None or self._request is not None:
+            return
+        host, port = endpoint
+        self.host_edit.setText(host)
+        self.port_spin.setValue(port)
+        self._start_request(None, automatic=True)
+
+    def _start_request(self, channel: int | None, *, automatic: bool = False) -> None:
         host = self.host_edit.text().strip()
         if not host or self._request is not None:
             return
         port = self.port_spin.value()
         self.status_label.setText("正在读取设备信息…" if channel is None else f"正在读取 CH{channel} 单帧…")
         results = Queue(maxsize=1)
-        self._request = (results, host, port, channel)
+        self._request = (results, host, port, channel, automatic)
         self._sync_buttons()
-        # 关闭窗口后允许在途事务完成，给驱动机会恢复临时传输设置。
-        Thread(target=_read_scope, args=(results, host, port, channel, self._manual_profile, self._identity),
-               daemon=False).start()
+        # 自动识别只发 *IDN?，不让 DNS 或超时阻挡退出。手动采波仍需恢复临时传输设置。
+        worker = Thread(target=_read_scope, args=(results, host, port, channel, self._manual_profile, self._identity),
+                        daemon=automatic and channel is None)
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            self._request = None
+            self._sync_buttons()
+            self.status_label.setText(f"无法启动读取任务：{exc}")
+            return
         self._poll.start()
 
     def _finish_request(self) -> None:
         if self._request is None:
             return
-        results, host, port, channel = self._request
+        results, host, port, channel, automatic = self._request
         try:
             frame, identity, extrema, error = results.get_nowait()
         except Empty:
@@ -268,7 +286,8 @@ class ExternalScopePane(QWidget):
                 self.status_label.setText(f"设备已识别。波形驱动：{profile.label}。")
             else:
                 self.status_label.setText("设备已识别，当前型号尚未匹配波形驱动。")
-                self._choose_profile()
+                if not automatic:
+                    self._choose_profile()
         self._sync_buttons()
 
     def _choose_profile(self) -> None:
