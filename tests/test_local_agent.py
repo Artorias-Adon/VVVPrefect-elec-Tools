@@ -215,20 +215,38 @@ class LocalAgentTest(unittest.TestCase):
         import ctypes
         from ctypes import wintypes as win
 
-        for _ in range(10):
-            client = self.connect()
-            owner, descriptor = win.LPVOID(), win.LPVOID()
-            result = ipc._security.GetSecurityInfo(win.HANDLE(client.socketDescriptor()), 6, 5,
-                                                   ctypes.byref(owner), None, None, None,
-                                                   ctypes.byref(descriptor))
-            self.assertEqual(result, 0)
+        owner_and_dacl = 5
+
+        def descriptor_text(descriptor):
             text = win.LPWSTR()
             try:
                 self.assertTrue(ipc._security.ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                    descriptor, 1, 5, ctypes.byref(text), None))
-                self.assertEqual(text.value, f"O:{ipc._user_sid()}D:P(D;;FA;;;NU)(A;;FA;;;{ipc._user_sid()})")
+                    descriptor, 1, owner_and_dacl, ctypes.byref(text), None))
+                return text.value
             finally:
                 ipc._kernel.LocalFree(text)
+
+        # Windows can render a well-known account SID as an SDDL alias, such as LA.
+        sid = ipc._user_sid()
+        expected_sddl = f"O:{sid}D:P(D;;FA;;;NU)(A;;FA;;;{sid})"
+        expected_descriptor = win.LPVOID()
+        self.assertTrue(ipc._security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            expected_sddl, 1, ctypes.byref(expected_descriptor), None))
+        try:
+            expected = descriptor_text(expected_descriptor)
+        finally:
+            ipc._kernel.LocalFree(expected_descriptor)
+
+        for _ in range(10):
+            client = self.connect()
+            owner, descriptor = win.LPVOID(), win.LPVOID()
+            result = ipc._security.GetSecurityInfo(win.HANDLE(client.socketDescriptor()), 6, owner_and_dacl,
+                                                   ctypes.byref(owner), None, None, None,
+                                                   ctypes.byref(descriptor))
+            self.assertEqual(result, 0)
+            try:
+                self.assertEqual(descriptor_text(descriptor), expected)
+            finally:
                 ipc._kernel.LocalFree(descriptor)
             client.write(_RAW)
             self.assertTrue(self.read_line(client)["ok"])
